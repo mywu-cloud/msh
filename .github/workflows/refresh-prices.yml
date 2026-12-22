@@ -55,3 +55,30 @@ jobs:
             echo "::error::$(echo "$body" | jq -r '.message // "Price refresh failed"')"
             exit 1
           fi
+
+      # 股價異動會清掉排行快取；依序重建，避免第一批使用者同時觸發大量查詢而讓 D1 過載。
+      # 查詢組合需與 backend/src/index.ts 的 PREWARM_QUERIES 一致；已有快取時會直接命中。
+      - name: Rebuild ranking caches
+        if: always()
+        run: |
+          failed=0
+          for market in twse tpex; do
+            for query in \
+              "limit=5000&sort=total_change&weeks=12&include_price=1" \
+              "limit=5000&sort=total_change&weeks=6&include_price=1" \
+              "limit=5000&sort=latest_change&weeks=6&include_price=1" \
+              "limit=50&sort=total_change&weeks=12&include_price=1"; do
+              ok=no
+              for attempt in 1 2 3; do
+                result=$(curl -s -o /dev/null -D headers.txt -w '%{http_code} %{time_total}s' --max-time 60 \
+                  "https://msh-api.tw-mywu.workers.dev/api/big-holder-changes?market=$market&$query") || true
+                cache=$(grep -i '^x-cache:' headers.txt | tr -d '\r' | cut -d' ' -f2)
+                echo "$market $query: $result ${cache:-}"
+                case "$result" in 200*) ok=yes; break;; esac
+                sleep 15
+              done
+              [ "$ok" = yes ] || failed=1
+              [ "${cache:-}" = HIT ] || sleep 8
+            done
+          done
+          [ "$failed" = 0 ] || echo "::warning::部分排行快取未能重建"
