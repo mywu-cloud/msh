@@ -3,13 +3,14 @@
 import { useState } from 'react'
 import useSWR from 'swr'
 import Link from 'next/link'
+import { LoadError } from '@/components/LoadError'
+import { fetcher } from '@/lib/fetcher'
 import { StaleMark } from '@/components/StaleMark'
 import { latestPriceDate, priceOf, shortDate } from '@/lib/price'
 import type { PriceInfo, PriceMap } from '@/lib/price'
 import { TrendingUp, TrendingDown, ChevronUp, ChevronDown, ChevronsUpDown, Download } from 'lucide-react'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://msh-api.tw-mywu.workers.dev'
-const fetcher = (url: string) => fetch(url).then(r => r.json())
 
 interface BigHolderRow {
   stock_code: string
@@ -205,7 +206,7 @@ export function SkillDashboard({ market, searchQuery, industry = '', concept = '
   const [sortKey, setSortKey] = useState<SortKey>('total_change')
   const [sortDir, setSortDir] = useState<SortDir>('desc')
 
-  const { data, error, isLoading } = useSWR<ApiResponse>(
+  const { data, error, isLoading, mutate } = useSWR<ApiResponse>(
     `${API_BASE}/api/big-holder-changes?market=${market}&limit=5000&sort=total_change&weeks=6&include_price=1`,
     fetcher,
     { revalidateOnFocus: false }
@@ -237,13 +238,7 @@ export function SkillDashboard({ market, searchQuery, industry = '', concept = '
     </div>
   )
 
-  if (error || !data) return (
-    <div className="p-8 text-center text-slate-600">
-      <TrendingDown className="w-12 h-12 mx-auto mb-3 opacity-30" />
-      <p className="font-medium">暫無資料</p>
-      <p className="text-sm mt-1">請確認 API 服務正常</p>
-    </div>
-  )
+  if (!data) return <LoadError onRetry={() => mutate()} />
 
   const rows: BigHolderRow[] = (Array.isArray(data) ? data : (data.data || [])).map(r => ({
     ...r, is_etf: isEtf(r.stock_code, r.stock_name || '')

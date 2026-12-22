@@ -17,6 +17,15 @@
 - 12週籌碼變化熱力圖
 - 股東人數背離警示
 
+## 排行查詢與彙總表
+
+排行讀的是 `weekly_holder_summary`（每檔每週一列），不直接加總原始分級資料。程式：`backend/src/weekly-summary.ts`。
+
+- `distributions` 仍是唯一依據。Worker 寫入後會標記該週，下次查詢時自動重算；每日排程也會補登漏記的週。
+- **若直接在 D1 Console 修改 `distributions`，請再執行** `UPDATE holder_weeks SET version = version + 1 WHERE date = 'YYYYMMDD';`，否則排行會停在舊值。
+- 調整 `holder-groups.ts` 的分級範圍時，除了升級快取 key，也要把 `SUMMARY_VERSION` 加 1。
+- 尚未執行 `migrations/0002_weekly_holder_summary.sql` 時會自動退回直接加總，結果相同但較慢。
+
 ## 收盤價來源
 
 程式：`backend/src/prices.ts`。**交易日期一律取自來源資料，不用「今天」推測**；上市、上櫃各自存檔，一邊失敗不影響另一邊。

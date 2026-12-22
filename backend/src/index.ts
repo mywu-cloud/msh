@@ -4,13 +4,14 @@
  * Cloudflare Workers Backend
  */
 
-import { bigHolderColumns, bigHolderRatio, megaHolderRatio, ratioChange, round2, summarizeWeek, TOTAL_BRACKET } from "./holder-groups";
+import { bigHolderRatio, megaHolderRatio, ratioChange, round2, summarizeWeek, TOTAL_BRACKET } from "./holder-groups";
 import type { BigHolderSqlRow, BracketLike } from "./holder-groups";
 import {
   DELETE_UNQUOTED_SQL, LATEST_PRICES_SQL, loadMarketPrices, loadRelayedTpex, MIN_ROWS, relayKey, retentionCutoff,
   TPEX_SOURCES, TWSE_SOURCES, UPSERT_PRICES_SQL,
 } from "./prices";
 import type { MarketResult, PriceInfo } from "./prices";
+import { markWeeksDirty, recentWeeks, reconcileWeeks, summaryColumns, weeklySource } from "./weekly-summary";
 
 export interface Env {
   DB: D1Database;
@@ -278,8 +279,7 @@ async function handleBigHolderChanges(request: Request, env: Env): Promise<Respo
   if (cached) return new Response(cached, { headers: { ...CORS_HEADERS, "X-Cache": "HIT" } });
 
   try {
-const datesResult = await env.DB.prepare(`SELECT DISTINCT date FROM holder_distribution ORDER BY date DESC LIMIT ${weeks + 1}`).all(); // 06/05 當週資料已於重新上傳後修正，恢復納入計算
-    const allDates = (datesResult.results || []).map((r: Record<string, unknown>) => r.date as string).sort();
+    const allDates = (await recentWeeks(env.DB, weeks + 1)).sort();
     if (allDates.length < 2) return jsonResponse({ meta: { market, weeks: allDates.length, dates: allDates }, data: [] });
 
     const weekDates = allDates.slice(-(weeks));
@@ -309,12 +309,11 @@ const datesResult = await env.DB.prepare(`SELECT DISTINCT date FROM holder_distr
 
     const sql = `
       SELECT hd.stock_code, si.stock_name, si.market, si.industry, hd.date,
-        ${bigHolderColumns("hd")}
-      FROM holder_distribution hd
+        ${summaryColumns("hd")}
+      FROM ${await weeklySource(env.DB, allNeeded)} hd
       LEFT JOIN stock_info si ON hd.stock_code = si.stock_code
       WHERE hd.date IN (${datesList})
       ${marketFilter} ${etfFilter} ${indFilter}
-      GROUP BY hd.stock_code, hd.date
       ORDER BY hd.stock_code, hd.date ASC
     `;
 
@@ -530,8 +529,7 @@ async function handleTopChanges(request: Request, env: Env): Promise<Response> {
   const cached = env.CACHE ? await env.CACHE.get(cacheKey) : null;
   if (cached) return new Response(cached, { headers: { ...CORS_HEADERS, "X-Cache": "HIT" } });
   try {
-    const datesResult = await env.DB.prepare(`SELECT DISTINCT date FROM holder_distribution ORDER BY date DESC LIMIT 3`).all();
-    const allDates = (datesResult.results || []).map((r: Record<string, unknown>) => r.date as string).sort();
+    const allDates = (await recentWeeks(env.DB, 3)).sort();
     if (allDates.length < 2) return jsonResponse({ meta: { type, market, limit, count: 0 }, data: [] });
     const latestDate = allDates[allDates.length - 1];
     const prevDate = allDates[allDates.length - 2];
@@ -540,7 +538,7 @@ async function handleTopChanges(request: Request, env: Env): Promise<Response> {
     else if (market === "tpex") marketFilter = `AND (si.market = 'tpex' OR (COALESCE(si.market, '') = '' AND CAST(hd.stock_code AS INTEGER) >= 4000))`;
     else if (market === "etf") marketFilter = "AND hd.stock_code LIKE '0%'";
     else marketFilter = "AND hd.stock_code NOT LIKE '0%'";
-    const sql = `SELECT hd.stock_code, si.stock_name, si.market, si.industry, hd.date, ${bigHolderColumns("hd")} FROM holder_distribution hd LEFT JOIN stock_info si ON hd.stock_code = si.stock_code WHERE hd.date IN ('${latestDate}', '${prevDate}') ${marketFilter} GROUP BY hd.stock_code, hd.date ORDER BY hd.stock_code, hd.date ASC`;
+    const sql = `SELECT hd.stock_code, si.stock_name, si.market, si.industry, hd.date, ${summaryColumns("hd")} FROM ${await weeklySource(env.DB, [latestDate, prevDate])} hd LEFT JOIN stock_info si ON hd.stock_code = si.stock_code WHERE hd.date IN ('${latestDate}', '${prevDate}') ${marketFilter} ORDER BY hd.stock_code, hd.date ASC`;
     const rawResult = await env.DB.prepare(sql).all();
     const byStock = new Map<string, { info: Record<string, string>; prev: number | null; curr: number | null; latestHolders: number; prevShares: number; currShares: number }>();
     for (const r of rawResult.results || []) {
@@ -712,8 +710,11 @@ async function handleTdccCsv(lines: string[], firstCells: string[], dateParam: s
   if (!isoDate) isoDate = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   let inserted = 0, skipped = 0, errors = 0;
   const isFirstChunk = !chunkIndexRaw || chunkIndexRaw === "0";
+  // 開始前先標記一次：萬一中途中斷，下次讀取仍會重算，不會停在舊的彙總
+  if (isFirstChunk) await markWeeksDirty(env.DB, [isoDate]);
   if (isFirstChunk) { try { await env.DB.prepare("DELETE FROM distributions WHERE date = ?").bind(isoDate).run(); } catch(e) { console.error("DELETE error:", e); } }
   let firstError = "";
+  const touchedDates = new Set([isoDate]);
   const BATCH = 100;
   for (let i = 0; i < normalizedDataRows.length; i += BATCH) {
     const batch = normalizedDataRows.slice(i, i + BATCH);
@@ -727,6 +728,7 @@ async function handleTdccCsv(lines: string[], firstCells: string[], dateParam: s
       if (!code || !/^[0-9A-Za-z]{3,8}$/.test(code)) { skipped++; batchSkipped++; continue; }
       let rowDate = isoDate;
       if (dateCol >= 0 && row[dateCol]) { const raw = row[dateCol].trim(); if (/^\d{8}$/.test(raw)) rowDate = raw; else if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) rowDate = raw.replace(/-/g, ""); }
+      touchedDates.add(rowDate);
       const rawBracket = (row[bracketCol] || "").trim(); const bracket = (BRACKET_LEVEL_MAP[rawBracket.toLowerCase()] || rawBracket).substring(0, 50);
       const holders = parseInt((row[holdersCol] || "0").replace(/,/g, "")) || 0;
       const shares = parseInt((row[sharesCol] || "0").replace(/,/g, "")) || 0;
@@ -740,6 +742,7 @@ async function handleTdccCsv(lines: string[], firstCells: string[], dateParam: s
       inserted += ok; errors += stmts.length - ok;
     } catch(e) { if (!firstError) firstError = e instanceof Error ? e.message : String(e); errors += stmts.length; }
   }
+  await markWeeksDirty(env.DB, touchedDates);
   try { await invalidateHolderCaches(env); } catch (e) { console.error("cache clear error:", e); }
   return jsonResponse({ success: inserted > 0, source: "tdcc", message: `TDCC：匯入 ${inserted} 筆，略過 ${skipped} 筆，失敗 ${errors} 筆`, date: isoDate, total_rows: dataRows.length, inserted, skipped, errors, ...(firstError ? { first_error: firstError } : {}) });
 }
@@ -752,8 +755,7 @@ async function handleStockDetail(request: Request, env: Env, stockCode: string):
   const cached = env.CACHE ? await env.CACHE.get(cacheKey) : null;
   if (cached) return new Response(cached, { headers: { ...CORS_HEADERS, "X-Cache": "HIT" } });
   try {
-    const datesResult = await env.DB.prepare("SELECT DISTINCT date FROM holder_distribution ORDER BY date DESC LIMIT 13").all(); // 06/05 當週資料已於重新上傳後修正，恢復納入計算
-    const allDates = (datesResult.results || []).map((r: Record<string, unknown>) => r.date as string).sort();
+    const allDates = (await recentWeeks(env.DB, 13)).sort();
     if (allDates.length < 2) return errorResponse("Insufficient data", 404);
     const weekDates = allDates.slice(-12);
     const prevDate = allDates.length > 12 ? allDates[allDates.length - 13] : allDates[0];
@@ -940,6 +942,7 @@ async function handleUpsertStock(request: Request, env: Env): Promise<Response> 
     if (!stmts.length) return errorResponse("No valid data to insert");
     const results = await env.DB.batch(stmts);
     const inserted = results.filter(r => r.success).length;
+    await markWeeksDirty(env.DB, Object.keys(body.dates).filter(d => /^\d{8}$/.test(d)));
     // Invalidate cache for this stock
     if (env.CACHE) {
       await env.CACHE.delete(`dist:${code}`);
@@ -987,6 +990,7 @@ async function handleFixDates(request: Request, env: Env): Promise<Response> {
       }
     }
     
+    await markWeeksDirty(env.DB, badDateList.flatMap(d => [d, d.replace(/-/g, '')]));
     if (env.CACHE) {
       await env.CACHE.delete('allstocks:v1');
       await invalidateHolderCaches(env);
@@ -1063,6 +1067,7 @@ async function handleSupplementNorway(request: Request, env: Env): Promise<Respo
       } catch (e) { errors++; }
     }
     
+    if (inserted > 0) await markWeeksDirty(env.DB, targetDates);
     if (env.CACHE) {
       await invalidateHolderCaches(env);
       await env.CACHE.delete('allstocks:v1');
@@ -1225,6 +1230,7 @@ async function handleFetchFinMindDistribution(request: Request, env: Env): Promi
     const rows = json.data || [];
     if (!rows.length) return jsonResponse({ success: false, message: "FinMind 該日期沒有資料", date: isoDate });
 
+    await markWeeksDirty(env.DB, [isoDate, dateParam]);
     await env.DB.prepare("DELETE FROM distributions WHERE date = ? OR date = ?").bind(isoDate, dateParam).run();
 
     let inserted = 0, skipped = 0, errors = 0, firstError = "";
@@ -1249,6 +1255,7 @@ async function handleFetchFinMindDistribution(request: Request, env: Env): Promi
                   inserted += ok; errors += stmts.length - ok;
           } catch (e) { if (!firstError) firstError = e instanceof Error ? e.message : String(e); errors += stmts.length; }
     }
+    await markWeeksDirty(env.DB, [isoDate, dateParam]);
     if (env.CACHE) {
             try {
                       await invalidateHolderCaches(env);
@@ -1295,6 +1302,7 @@ async function prewarmCaches(env: Env): Promise<{ warmed: number; failed: number
       if (res.ok) warmed++; else failed++;
     } catch (e) { failed++; console.error("prewarm error:", path, e); }
   };
+  try { await reconcileWeeks(env.DB); } catch (e) { console.error("reconcileWeeks error:", e); }
   // 依序執行，避免同時對 D1 發出大量彙總查詢
   for (const m of ["twse", "tpex"]) {
     for (const q of PREWARM_QUERIES) await run(q.replace("{m}", m), handleBigHolderChanges);

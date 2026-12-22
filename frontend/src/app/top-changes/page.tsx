@@ -8,12 +8,13 @@ import clsx from 'clsx'
 import { getSignals, isCandidate, isSustainedBuying, recentTotal, scoreStock, SCORE_VERSION } from '@/lib/scoring'
 import type { SignalTone } from '@/lib/scoring'
 import { HolderNote } from '@/components/HolderNote'
+import { LoadError } from '@/components/LoadError'
+import { fetcher } from '@/lib/fetcher'
 import { StaleMark } from '@/components/StaleMark'
 import { isStale, latestPriceDate, priceOf, shortDate } from '@/lib/price'
 import type { PriceInfo, PriceMap } from '@/lib/price'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://msh-api.tw-mywu.workers.dev'
-const fetcher = (url: string) => fetch(url).then(r => r.json())
 
 type Market = 'twse' | 'tpex'
 
@@ -258,7 +259,7 @@ function HolderPriceTable({ rows, weekDates, priceMap, listDate, emptyMessage, t
 
 // ─── 起漲標的 + Save + Download 整合組件 ────────────────────────────────────
 function ScreenerWithSave({ market }: { market: Market }) {
-  const { data, isLoading } = useSWR<BHResponse>(
+  const { data, error, isLoading, mutate } = useSWR<BHResponse>(
     `${API_BASE}/api/big-holder-changes?market=${market}&limit=5000&sort=total_change&weeks=12&include_price=1`,
     fetcher,
     { revalidateOnFocus: false }
@@ -400,6 +401,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
   }
 
   if (isLoading) return <div className="flex items-center justify-center py-8 text-slate-400 text-sm"><span className="animate-spin mr-2 text-lg">⟳</span>分析中...</div>
+  if (error && !data) return <LoadError onRetry={() => mutate()} />
 
   const displayDates = weekDates.slice(-6)
 
@@ -540,7 +542,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
 // ─── 本週主力異動 Panel ───────────────────────────────────────────────────────
 function WeeklyChangesPanel({ market }: { market: Market }) {
   const [type, setType] = useState<'increase' | 'decrease'>('increase')
-  const { data, isLoading } = useSWR<BHResponse>(
+  const { data, error, isLoading, mutate } = useSWR<BHResponse>(
     `${API_BASE}/api/big-holder-changes?market=${market}&limit=5000&sort=latest_change&weeks=6&include_price=1`,
     fetcher, { revalidateOnFocus: false, refreshInterval: 60000 }
   )
@@ -590,7 +592,8 @@ function WeeklyChangesPanel({ market }: { market: Market }) {
         )}
       </div>
       {isLoading && <div className="flex items-center justify-center py-8 text-slate-400 text-sm"><span className="animate-spin mr-2">⟳</span>載入中...</div>}
-      {!isLoading && (
+      {error && !data && <LoadError onRetry={() => mutate()} />}
+      {!isLoading && data && (
         <HolderPriceTable rows={filtered} weekDates={weekDates} priceMap={priceMap} listDate={listDate} emptyMessage="暫無資料" />
       )}
     </div>
@@ -599,7 +602,7 @@ function WeeklyChangesPanel({ market }: { market: Market }) {
 
 // ─── 12週籌碼熱力圖 Panel ─────────────────────────────────────────────────────
 function HeatmapPanel({ market }: { market: Market }) {
-  const { data, isLoading } = useSWR<BHResponse>(
+  const { data, error, isLoading, mutate } = useSWR<BHResponse>(
     `${API_BASE}/api/big-holder-changes?market=${market}&limit=50&sort=total_change&weeks=12&include_price=1`,
     fetcher, { revalidateOnFocus: false }
   )
@@ -610,6 +613,7 @@ function HeatmapPanel({ market }: { market: Market }) {
   )
   const priceMap = pricesData?.data || {}
   if (isLoading) return <div className="flex items-center justify-center py-8 text-slate-400 text-sm"><span className="animate-spin mr-2">⟳</span>計算熱力圖...</div>
+  if (error && !data) return <LoadError onRetry={() => mutate()} />
   let rows: BHRow[] = (data?.data || [])
   rows = rows.filter(r => shouldInclude(r)).slice(0, 30)
   const listDate = latestPriceDate(rows, priceMap)
@@ -695,7 +699,7 @@ function HeatmapPanel({ market }: { market: Market }) {
 
 // ─── 股東人數背離警示 Panel ───────────────────────────────────────────────────
 function DivergencePanel({ market }: { market: Market }) {
-  const { data, isLoading } = useSWR<BHResponse>(
+  const { data, error, isLoading, mutate } = useSWR<BHResponse>(
     `${API_BASE}/api/big-holder-changes?market=${market}&limit=5000&sort=total_change&weeks=12&include_price=1`,
     fetcher, { revalidateOnFocus: false }
   )
@@ -707,6 +711,7 @@ function DivergencePanel({ market }: { market: Market }) {
   const priceMap = pricesData?.data || {}
 
   if (isLoading) return <div className="flex items-center justify-center py-8 text-slate-400 text-sm"><span className="animate-spin mr-2">⟳</span>分析中...</div>
+  if (error && !data) return <LoadError onRetry={() => mutate()} />
   let rows: BHRow[] = data?.data || []
   rows = rows.filter(r => shouldInclude(r))
   const listDate = latestPriceDate(rows, priceMap)
