@@ -17,6 +17,19 @@
 - 12週籌碼變化熱力圖
 - 股東人數背離警示
 
+## 收盤價來源
+
+程式：`backend/src/prices.ts`。**交易日期一律取自來源資料，不用「今天」推測**；上市、上櫃各自存檔，一邊失敗不影響另一邊。
+
+| 市場 | 依序嘗試 |
+|------|---------|
+| 上市 | 證交所網站 STOCK_DAY_ALL（CSV，收盤後當天更新）→ 證交所網站 MI_INDEX → 證交所 OpenAPI（隔日清晨才更新） |
+| 上櫃 | 櫃買 OpenAPI `tpex_mainboard_quotes` → `tpex_mainboard_daily_close_quotes` |
+
+- 排程（台灣時間）：週一～五 19:00、週二～六 06:30（補抓前一交易日）。Cloudflare 的星期數字 1 是週日，設定時一律用英文縮寫。
+- 回傳 HTML、檔數過少或日期異常的來源會略過並記錄原因；任一市場失敗時，GitHub Actions 的「Refresh Stock Prices」會顯示失敗。
+- `/api/prices` 回傳每檔最近一次有成交的價格與 `trade_date`；頁面上日期較舊的價格會標示日期。
+
 ## 大股東定義
 
 唯一定義在 `backend/src/holder-groups.ts`，前後端共用（1 張 = 1,000 股）：

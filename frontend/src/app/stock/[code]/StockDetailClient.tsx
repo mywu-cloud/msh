@@ -42,7 +42,7 @@ interface StockSummary {
   small_holder_trend: number | null
   total_holders: number
   latest_ratio: number | null
-  price?: { close: number; change: number; change_pct: number } | null
+  price?: { close: number; change: number; change_pct: number; trade_date?: string } | null
   week_dates: string[]
   weekly_ratios: Array<{ date: string; big: number | null; upper?: number | null; mid: number | null; small: number | null }>
 }
@@ -170,7 +170,7 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
             <div className={`text-sm font-medium ${summary.price.change > 0 ? 'text-red-600' : summary.price.change < 0 ? 'text-green-600' : 'text-slate-500'}`}>
               {summary.price.change > 0 ? '+' : ''}{summary.price.change.toFixed(2)} ({summary.price.change > 0 ? '+' : ''}{summary.price.change_pct.toFixed(2)}%)
             </div>
-            <div className="text-xs text-slate-400 mt-0.5">收盤價</div>
+            <div className="text-xs text-slate-400 mt-0.5">{summary.price.trade_date ? formatDate(summary.price.trade_date) + ' ' : ''}收盤價</div>
           </div>
         )}
       </div>

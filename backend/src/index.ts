@@ -6,6 +6,11 @@
 
 import { bigHolderColumns, bigHolderRatio, megaHolderRatio, ratioChange, round2, summarizeWeek, TOTAL_BRACKET } from "./holder-groups";
 import type { BigHolderSqlRow, BracketLike } from "./holder-groups";
+import {
+  DELETE_UNQUOTED_SQL, LATEST_PRICES_SQL, loadMarketPrices, MIN_ROWS, retentionCutoff,
+  TPEX_SOURCES, TWSE_SOURCES, UPSERT_PRICES_SQL,
+} from "./prices";
+import type { MarketResult, PriceInfo } from "./prices";
 
 export interface Env {
   DB: D1Database;
@@ -23,9 +28,10 @@ const CORS_HEADERS = {
 
 // ─── Cache TTLs ──────────────────────────────────────────────────────────────
 // 股權分散表每週更新一次、股價每日收盤後更新一次；兩者寫入時都會主動清除快取
-// （invalidateHolderCaches / prices:latest），排程再預熱，所以 TTL 可以放長。
+// （invalidateHolderCaches / PRICES_CACHE_KEY），排程再預熱，所以 TTL 可以放長。
 const HOLDER_CACHE_TTL = 7 * 86400;   // big-holder-changes / top-changes
 const PRICES_CACHE_TTL = 12 * 3600;   // /api/prices
+const PRICES_CACHE_KEY = "prices:v2:latest";
 const LISTED_CODES_TTL = 7 * 86400;   // ISIN 上市/上櫃代碼表
 
 // 快取 key 前綴。大股東口徑（holder-groups.ts）改變時必須升版，避免讀到舊口徑的內容。
@@ -65,73 +71,6 @@ function errorResponse(message: string, status = 400): Response {
   return jsonResponse({ error: message }, status);
 }
 
-// ─── TWSE / TPEX Price Fetcher (免費 OpenAPI，無需 Token) ────────────────────
-
-const TWSE_PRICE_API = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL";
-const TPEX_PRICE_API = "https://www.tpex.org.tw/openapi/v1/exchangeReport/DAILY_CLOSE_QUOTES";
-
-interface PriceInfo {
-  close: number;
-  change: number;
-  change_pct: number;
-}
-
-async function fetchTwsePrices(): Promise<Map<string, PriceInfo>> {
-  const result = new Map<string, PriceInfo>();
-  try {
-    const res = await fetch(TWSE_PRICE_API, {
-      headers: { "User-Agent": "MSH-API/2.0", "Cache-Control": "no-cache" },
-      cf: { cacheTtl: 0, cacheEverything: false },
-    });
-    if (!res.ok) return result;
-    const data = await res.json() as Array<{
-      Code: string; ClosingPrice: string; Change: string;
-    }>;
-    for (const row of data) {
-      const close = parseFloat(row.ClosingPrice?.replace(/,/g, "") || "0");
-      const change = parseFloat(row.Change?.replace(/[+,]/g, "") || "0");
-      const prev = close - change;
-      const change_pct = prev > 0 ? Math.round((change / prev) * 10000) / 100 : 0;
-      if (close > 0 && row.Code) {
-        result.set(row.Code.trim(), { close, change: Math.round(change * 100) / 100, change_pct });
-      }
-    }
-  } catch (e) {
-    console.error("fetchTwsePrices error:", e);
-  }
-  return result;
-}
-
-// 上櫃收盤價：櫃買中心 OpenAPI 一次取得全部上櫃股（取代逐檔 Yahoo 請求，
-// 原作法 500 檔 × 1 請求會超過 Workers 子請求上限而全數失敗）。
-// codes 有給時只回傳指定代碼；不給則回傳全部。
-async function fetchTpexPrices(codes?: string[]): Promise<Map<string, PriceInfo>> {
-  const result = new Map<string, PriceInfo>();
-  const want = codes && codes.length ? new Set(codes) : null;
-  try {
-    const res = await fetch(TPEX_PRICE_API, {
-      headers: { "User-Agent": "MSH-API/2.0", "Cache-Control": "no-cache" },
-      cf: { cacheTtl: 0, cacheEverything: false },
-    });
-    if (!res.ok) return result;
-    const data = await res.json() as Array<{ SecuritiesCompanyCode?: string; Close?: string; Change?: string }>;
-    if (!Array.isArray(data)) return result;
-    for (const row of data) {
-      const code = (row.SecuritiesCompanyCode || "").trim();
-      if (!code || (want && !want.has(code))) continue;
-      const close = parseFloat((row.Close || "").replace(/,/g, ""));
-      if (!(close > 0)) continue; // "---" 等無成交
-      let change = parseFloat((row.Change || "0").replace(/[+,\s]/g, ""));
-      if (!Number.isFinite(change)) change = 0;
-      const prev = close - change;
-      const change_pct = prev > 0 ? Math.round((change / prev) * 10000) / 100 : 0;
-      result.set(code, { close, change: Math.round(change * 100) / 100, change_pct });
-    }
-  } catch (e) {
-    console.error("fetchTpexPrices error:", e);
-  }
-  return result;
-}
 // ─── Official Listed-Securities Master (used to filter out delisted stocks) ─
 // Source: TWSE ISIN lookup (covers both TWSE strMode=2 and TPEx strMode=4).
 // Cached in KV for 24h; fails open (returns empty set) so a fetch failure never
@@ -321,6 +260,8 @@ async function initDb(env: Env): Promise<void> {
   }
 }
 
+interface StoredPrice extends PriceInfo { stock_code: string; trade_date: string }
+
 // ─── handleBigHolderChanges ──────────────────────────────────────────────────
 async function handleBigHolderChanges(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
@@ -429,16 +370,13 @@ const datesResult = await env.DB.prepare(`SELECT DISTINCT date FROM holder_distr
     else filteredResult.sort((a, b) => b.total_change - a.total_change);
     const topResult = filteredResult.slice(0, limit);
 
-    let priceMap = new Map<string, PriceInfo>();
+    const priceMap = new Map<string, PriceInfo & { trade_date: string }>();
     if (includePrice) {
       try {
-        // Step 1: Load prices from D1 stock_prices table (covers TWSE stocks from scheduled job)
-        const priceRows = await env.DB.prepare(
-          'SELECT stock_code, close, change, change_pct FROM stock_prices ORDER BY trade_date DESC'
-        ).all();
+        const priceRows = await env.DB.prepare(LATEST_PRICES_SQL).all();
         for (const row of priceRows.results || []) {
-          const r = row as { stock_code: string; close: number; change: number; change_pct: number };
-          if (r.close > 0 && !priceMap.has(r.stock_code)) priceMap.set(r.stock_code, { close: r.close, change: r.change, change_pct: r.change_pct });
+          const r = row as unknown as StoredPrice;
+          priceMap.set(r.stock_code, { close: r.close, change: r.change, change_pct: r.change_pct, trade_date: r.trade_date });
         }
         // 上市與上櫃股價皆由每日排程寫入 stock_prices，這裡不再即時對外抓取。
       } catch (e) { console.error("price fetch error:", e); }
@@ -852,22 +790,10 @@ async function handleStockDetail(request: Request, env: Env, stockCode: string):
     const total_holders = latestRow.total_holders; const total_shares = latestRow.total_shares; const prev_total_shares = prevRow.total_shares;
     let price = null;
     try {
-      // First try D1 stock_prices table (covers both TWSE and TPEX from scheduled job)
-      const priceRow = await env.DB.prepare(
-        'SELECT close, change, change_pct FROM stock_prices WHERE stock_code = ? ORDER BY trade_date DESC LIMIT 1'
-      ).bind(code).first() as { close: number; change: number; change_pct: number } | null;
-      if (priceRow && priceRow.close > 0) {
-        price = { close: priceRow.close, change: priceRow.change, change_pct: priceRow.change_pct };
-      } else {
-        // Fall back to live TWSE API (for TWSE stocks not yet in D1)
-        const twsePrices = await fetchTwsePrices();
-        price = twsePrices.get(code) || null;
-        // If still not found and looks like TPEX code range, try TPEX OpenAPI
-        if (!price && /^[456789]/.test(code)) {
-          const tpexPrices = await fetchTpexPrices([code]);
-          price = tpexPrices.get(code) || null;
-        }
-      }
+      // 上市與上櫃皆由每日排程寫入；取該股最近一次有成交的價格，並附上日期
+      price = await env.DB.prepare(
+        'SELECT close, change, change_pct, trade_date FROM stock_prices WHERE stock_code = ? AND close > 0 ORDER BY trade_date DESC LIMIT 1'
+      ).bind(code).first();
     } catch(e) { console.error('price fetch for stock detail error:', e); }
     const responseData = {
       stock_code: code, stock_name: stockName, market, industry,
@@ -1175,171 +1101,62 @@ async function initPricesDb(env: Env): Promise<void> {
 }
 
 // ─── handleFetchAndSavePrices ────────────────────────────────────────────────
-// Fetch TWSE + TPEX prices and save to stock_prices table
-// Uses TWSE MI_INDEX to get actual trade date (not today's calendar date)
-async function handleFetchAndSavePrices(env: Env): Promise<{ success: boolean; message: string; trade_date?: string; saved?: number }> {
-  try {
-    await initPricesDb(env);
+interface MarketSaveReport { ok: boolean; trade_date: string | null; source: string | null; count: number; changed: number; errors: string[] }
+interface PriceSaveReport { success: boolean; message: string; trade_date?: string; changed: number; markets: Record<"twse" | "tpex", MarketSaveReport> }
 
-    // ── Step 1: Get actual trade date from APIs ──────────────────────────────
-    // Strategy: fetch TPEX (has CDate per row) or TWSE MI_INDEX, validate <= today TW
-    const now0 = new Date();
-    const twNow0 = new Date(now0.getTime() + 8 * 3600000);
-    const todayTW = twNow0.toISOString().slice(0, 10).replace(/-/g, ''); // YYYYMMDD today in TW
-    const twHour = twNow0.getUTCHours(); // hour in TW time
-    let tradeDate = '';
-    // Fetch trading date directly from TWSE (most reliable)
+function todayInTaipei(): string {
+  return new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10).replace(/-/g, "");
+}
+
+// 抓取上市與上櫃收盤價並存入 stock_prices。兩個市場各自用來源資料的日期存檔，
+// 一邊失敗不影響另一邊，也不會刪掉失敗那邊的既有價格。
+async function handleFetchAndSavePrices(env: Env): Promise<PriceSaveReport> {
+  const today = todayInTaipei();
+  const [twse, tpex] = await Promise.all([
+    loadMarketPrices(TWSE_SOURCES, MIN_ROWS.twse, today),
+    loadMarketPrices(TPEX_SOURCES, MIN_ROWS.tpex, today),
+  ]);
+  const report = (r: MarketResult): MarketSaveReport => ({ ok: false, trade_date: r.date, source: r.source, count: r.prices.size, changed: 0, errors: [...r.errors] });
+  const markets = { twse: report(twse), tpex: report(tpex) };
+
+  await initPricesDb(env);
+  for (const [name, result] of [["twse", twse], ["tpex", tpex]] as const) {
+    if (!result.date) continue;
     try {
-      const twseDate = await fetch('https://www.twse.com.tw/exchangeReport/STOCK_DAY_ALL?response=json', {
-        headers: { 'User-Agent': 'MSH-API/2.0', 'Cache-Control': 'no-cache' },
-        cf: { cacheTtl: 0, cacheEverything: false },
-      });
-      if (twseDate.ok) {
-        const tdata = await twseDate.json() as { date?: string };
-        if (tdata.date && /^\d{8}$/.test(tdata.date)) tradeDate = tdata.date;
-      }
-    } catch (_) {}
-
-    // Try TPEX first — it often has CDate in each row: "2026/06/15"
-    if (!tradeDate) { // only use TPEX if the primary TWSE STOCK_DAY_ALL date wasn't found
-      try {
-      const tpexRes = await fetch('https://www.tpex.org.tw/openapi/v1/exchangeReport/DAILY_CLOSE_QUOTES', {
-        headers: { 'User-Agent': 'MSH-API/2.0', 'Cache-Control': 'no-cache' },
-        cf: { cacheTtl: 0, cacheEverything: false },
-      });
-      if (tpexRes.ok) {
-        const tpexData = await tpexRes.json() as Array<{ CDate?: string; SecuritiesCompanyCode?: string }>;
-        if (Array.isArray(tpexData) && tpexData.length > 0) {
-          const cdateRaw = tpexData[0].CDate || '';
-          // CDate format: "2026/06/15" → "20260615"
-          const d = cdateRaw.replace(/\//g, '');
-          if (/^\d{8}$/.test(d) && d <= todayTW) {
-            tradeDate = d;
-            console.log('Got trade date from TPEX CDate:', tradeDate);
-          }
-        }
-      }
-    } catch (e) { console.warn('TPEX date fetch failed:', e); }
-    }
-
-    // Try TWSE MI_INDEX if TPEX failed
-    if (!tradeDate) {
-      try {
-        const miRes = await fetch('https://openapi.twse.com.tw/v1/exchangeReport/MI_INDEX', {
-          headers: { 'User-Agent': 'MSH-API/2.0', 'Cache-Control': 'no-cache' },
-          cf: { cacheTtl: 0, cacheEverything: false },
-        });
-        if (miRes.ok) {
-          const miData = await miRes.json() as Array<{ Date?: string }>;
-          if (Array.isArray(miData) && miData.length > 0 && miData[0].Date) {
-            const d = String(miData[0].Date).replace(/\//g, '');
-            if (/^\d{8}$/.test(d) && d <= todayTW) {
-              tradeDate = d;
-              console.log('Got trade date from MI_INDEX:', tradeDate);
-            }
-          }
-        }
-      } catch (e) { console.warn('MI_INDEX fetch failed:', e); }
-    }
-
-    // Fallback: use yesterday TW if after 14:00 TW (market closed), else day before
-    if (!tradeDate) {
-      // Use today if market may be open (before 14:00 TW), else use yesterday
-      const offsetDays = twHour >= 14 ? 0 : -1;
-      const fallback = new Date(twNow0.getTime() + offsetDays * 86400000);
-      tradeDate = fallback.toISOString().slice(0, 10).replace(/-/g, '');
-      // Skip weekends: if Saturday(6) use Friday, if Sunday(0) use Friday
-      const dow = fallback.getUTCDay();
-      if (dow === 6) tradeDate = new Date(fallback.getTime() - 86400000).toISOString().slice(0, 10).replace(/-/g, '');
-      if (dow === 0) tradeDate = new Date(fallback.getTime() - 2 * 86400000).toISOString().slice(0, 10).replace(/-/g, '');
-      console.log('Using fallback trade date:', tradeDate);
-    }
-
-    console.log('Final trade date:', tradeDate, 'Today TW:', todayTW);
-
-        // ── Step 2: Fetch prices from TWSE + TPEX ────────────────────────────────
-    // 上市：TWSE OpenAPI；上櫃：櫃買 OpenAPI（各一個請求取得全市場）
-    const [twsePrices, tpexPrices] = await Promise.all([fetchTwsePrices(), fetchTpexPrices()]);
-    const allPrices = new Map<string, PriceInfo>();
-    for (const [k, v] of twsePrices) allPrices.set(k, v);
-    for (const [k, v] of tpexPrices) allPrices.set(k, v);
-    
-
-    // ── Step 2b: Freshness guard — detect stale (未更新) source data ──────────
-    // openapi.twse.com.tw's STOCK_DAY_ALL snapshot has no date field of its own,
-    // so if it hasn't refreshed yet it will silently keep serving the previous
-    // trading day's numbers even though tradeDate (derived from TPEX CDate /
-    // MI_INDEX) has already advanced to a new day. Without this guard, stale
-    // prices get saved under the new tradeDate label (e.g. Friday's close saved
-    // as Monday's) — this is what caused 2330 to show a wrong 08/03 收盤 that
-    // was actually 07/31's price.
-    try {
-      const prevRow = await env.DB.prepare(
-        'SELECT trade_date FROM stock_prices WHERE trade_date < ? ORDER BY trade_date DESC LIMIT 1'
-      ).bind(tradeDate).first() as { trade_date: string } | null;
-      if (prevRow?.trade_date && prevRow.trade_date !== tradeDate) {
-        const prevPricesResult = await env.DB.prepare(
-          'SELECT stock_code, close, change FROM stock_prices WHERE trade_date = ?'
-        ).bind(prevRow.trade_date).all();
-        const prevMap = new Map<string, { close: number; change: number }>();
-        for (const row of prevPricesResult.results || []) {
-          const r = row as { stock_code: string; close: number; change: number };
-          prevMap.set(r.stock_code, { close: r.close, change: r.change });
-        }
-        let compared = 0, identical = 0;
-        for (const [code, p] of twsePrices) {
-          const prev = prevMap.get(code);
-          if (!prev) continue;
-          compared++;
-          if (prev.close === p.close && prev.change === p.change) identical++;
-        }
-        // If the vast majority of TWSE stocks are byte-identical to the prior
-        // stored trading day, the upstream source almost certainly hasn't
-        // refreshed yet — refuse to save mislabeled stale data.
-        if (compared >= 50 && identical / compared > 0.9) {
-          console.warn(`Stale source data detected: ${identical}/${compared} TWSE stocks identical to ${prevRow.trade_date}; skipping save for ${tradeDate}`);
-          return { success: false, message: `偵測到來源資料尚未更新（與 ${prevRow.trade_date} 幾乎完全相同），已略過儲存 ${tradeDate} 的股價，避免標記錯誤日期` };
-        }
-      }
-    } catch (e) { console.warn('Freshness guard check failed:', e); }
-if (allPrices.size === 0) return { success: false, message: 'No price data fetched (market may be closed)' };
-
-    // ── Step 3: Batch insert into D1 ─────────────────────────────────────────
-    const stmts: D1PreparedStatement[] = [];
-    for (const [code, p] of allPrices) {
-      stmts.push(env.DB.prepare(
-        'INSERT OR REPLACE INTO stock_prices (stock_code, trade_date, close, change, change_pct, updated_at) VALUES (?,?,?,?,?,datetime(\'now\'))'
-      ).bind(code, tradeDate, p.close, p.change, p.change_pct));
-    }
-    let saved = 0;
-    const BATCH = 200;
-    for (let i = 0; i < stmts.length; i += BATCH) {
-      const results = await env.DB.batch(stmts.slice(i, i + BATCH));
-      saved += results.filter(r => r.success).length;
-    }
-
-        // ── Step 3b: Clean up stale entries stored under wrong calendar date ─────────
-    // todayTW is computed in Step 1; if actual trade date differs, delete wrong entries
-    if (todayTW !== tradeDate) {
-      try {
-        await env.DB.prepare('DELETE FROM stock_prices WHERE trade_date != ?').bind(tradeDate).run();
-        console.log('Deleted stale entries for calendar date ' + todayTW);
-      } catch (e) { console.warn('Cleanup stale dates failed:', e); }
-    }
-
-// ── Step 4: Invalidate KV cache ──────────────────────────────────────────
-    if (env.CACHE) {
-      await env.CACHE.delete('prices:latest');
-      await env.CACHE.delete('prices:date');
-      // big-holder-changes 回應內含股價，股價更新後一併清除（排程稍後會預熱）
-      try { await invalidateHolderCaches(env); } catch (e) { console.error("cache clear error:", e); }
-    }
-    console.log(`Prices saved: ${saved} stocks for ${tradeDate}`);
-    return { success: true, message: `Saved ${saved} prices for ${tradeDate}`, trade_date: tradeDate, saved };
-  } catch (err) {
-    console.error("handleFetchAndSavePrices error:", err);
-    return { success: false, message: String(err) };
+      const payload = JSON.stringify([...result.prices].map(([code, p]) => [code, p.close, p.change, p.change_pct]));
+      const res = await env.DB.prepare(UPSERT_PRICES_SQL).bind(payload, result.date).run();
+      markets[name].changed = res.meta?.changes || 0;
+      markets[name].ok = true;
+    } catch (e) { markets[name].errors.push(`寫入失敗: ${String(e)}`); }
   }
+
+  const changedBefore = markets.twse.changed + markets.tpex.changed;
+  let changed = changedBefore;
+  const newest = [twse.date, tpex.date].filter((d): d is string => !!d).sort().pop();
+  try {
+    if (markets.twse.ok && markets.tpex.ok && twse.date === tpex.date) {
+      const codes = JSON.stringify([...twse.prices.keys(), ...tpex.prices.keys()]);
+      const res = await env.DB.prepare(DELETE_UNQUOTED_SQL).bind(twse.date, codes).run();
+      changed += res.meta?.changes || 0;
+    }
+    if (newest && changedBefore > 0) {
+      await env.DB.prepare("DELETE FROM stock_prices WHERE trade_date < ?").bind(retentionCutoff(newest)).run();
+    }
+  } catch (e) { console.error("price cleanup error:", e); }
+
+  // big-holder-changes 回應內含股價，所以有異動時一併清除；沒有異動就保留快取，
+  // 避免同一晚重複觸發時把預熱好的內容清空。
+  if (env.CACHE && changed > 0) {
+    await env.CACHE.delete(PRICES_CACHE_KEY);
+    try { await invalidateHolderCaches(env); } catch (e) { console.error("cache clear error:", e); }
+  }
+
+  const describe = (label: string, m: MarketSaveReport) =>
+    m.ok ? `${label} ${m.trade_date} ${m.count} 檔（異動 ${m.changed}）` : `${label}失敗：${m.errors.join("；") || "無資料"}`;
+  const message = `${describe("上市", markets.twse)}，${describe("上櫃", markets.tpex)}`;
+  const success = markets.twse.ok && markets.tpex.ok;
+  if (success) console.log("prices:", message); else console.error("prices:", message);
+  return { success, message, trade_date: newest, changed, markets };
 }
 
 // ─── handleGetPrices ─────────────────────────────────────────────────────────
@@ -1348,38 +1165,28 @@ async function handleGetPrices(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const dateParam = url.searchParams.get('date') || '';
   const codesParam = url.searchParams.get('codes') || '';
-  const cacheKey = 'prices:latest';
+  const cacheKey = PRICES_CACHE_KEY;
   if (!codesParam && !dateParam) {
     const cached = env.CACHE ? await env.CACHE.get(cacheKey) : null;
     if (cached) return new Response(cached, { headers: { ...CORS_HEADERS, 'X-Cache': 'HIT' } });
   }
   try {
     await initPricesDb(env);
+    // 未指定日期：回傳每檔最近一次有成交的價格。某市場當天抓取失敗或個股暫停交易時，
+    // 仍會有前一筆價格，前端依各檔的 trade_date 標示。
+    const result = dateParam
+      ? await env.DB.prepare('SELECT stock_code, close, change, change_pct, trade_date FROM stock_prices WHERE trade_date = ?').bind(dateParam).all()
+      : await env.DB.prepare(LATEST_PRICES_SQL).all();
+    const wanted = codesParam ? new Set(codesParam.split(',').map((c: string) => c.trim()).filter(Boolean)) : null;
+    const priceMap: Record<string, PriceInfo & { trade_date: string }> = {};
     let tradeDate = dateParam;
-    if (!tradeDate) {
-      const latest = await env.DB.prepare(
-        'SELECT trade_date FROM stock_prices ORDER BY trade_date DESC LIMIT 1'
-      ).first() as { trade_date: string } | null;
-      tradeDate = latest?.trade_date || '';
+    for (const row of result.results || []) {
+      const r = row as unknown as StoredPrice;
+      if (!dateParam && r.trade_date > tradeDate) tradeDate = r.trade_date;
+      if (wanted && !wanted.has(r.stock_code)) continue;
+      priceMap[r.stock_code] = { close: r.close, change: r.change, change_pct: r.change_pct, trade_date: r.trade_date };
     }
     if (!tradeDate) return jsonResponse({ trade_date: null, count: 0, data: {} });
-    let sql: string;
-    let params: (string | number)[];
-    if (codesParam) {
-      const codes = codesParam.split(',').map((c: string) => c.trim()).filter(Boolean).slice(0, 500);
-      const placeholders = codes.map(() => '?').join(',');
-      sql = `SELECT stock_code, close, change, change_pct FROM stock_prices WHERE trade_date = ? AND stock_code IN (${placeholders})`;
-      params = [tradeDate, ...codes];
-    } else {
-      sql = 'SELECT stock_code, close, change, change_pct FROM stock_prices WHERE trade_date = ?';
-      params = [tradeDate];
-    }
-    const result = await env.DB.prepare(sql).bind(...params).all();
-    const priceMap: Record<string, { close: number; change: number; change_pct: number }> = {};
-    for (const row of result.results || []) {
-      const r = row as { stock_code: string; close: number; change: number; change_pct: number };
-      priceMap[r.stock_code] = { close: r.close, change: r.change, change_pct: r.change_pct };
-    }
     const responseData = { trade_date: tradeDate, count: Object.keys(priceMap).length, data: priceMap };
     const text = JSON.stringify(responseData);
     if (!codesParam && !dateParam && env.CACHE) {
@@ -1451,7 +1258,7 @@ async function handleRefreshPrices(request: Request, env: Env): Promise<Response
   return jsonResponse(result);
 }
 
-const SATURDAY_PREWARM_CRON = "30 9 * * 6"; // 台灣時間週六 17:30（TDCC 爬蟲 16:00 之後）
+const SATURDAY_PREWARM_CRON = "30 9 * * sat"; // 台灣時間週六 17:30（TDCC 爬蟲 16:00 之後）
 
 // ─── Cache Prewarm ───────────────────────────────────────────────────────────
 // 依前端實際使用的參數組合預先計算並寫入 KV，讓使用者不會碰到冷啟動。
@@ -1540,7 +1347,7 @@ export default {
   },
 
   async scheduled(event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
-    // 週六（TDCC 週資料上傳後）只預熱；平日晚間先更新股價與代碼表再預熱
+    // 週六（TDCC 週資料上傳後）只預熱；平日晚間與隔日清晨先更新股價與代碼表再預熱
     if (event.cron !== SATURDAY_PREWARM_CRON) {
       await handleFetchAndSavePrices(env);
       await getListedCodesSet(env, { refresh: true });
