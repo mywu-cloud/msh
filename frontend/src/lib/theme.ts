@@ -57,7 +57,9 @@ export function useChartColors() {
     down: dark ? '#34d399' : '#22c55e',
     blue: dark ? '#60a5fa' : '#3b82f6',
     amber: '#f59e0b',
+    violet: dark ? '#a78bfa' : '#8b5cf6',
     upFill: dark ? 'rgba(239,68,68,0.35)' : '#fecaca',
+    violetFill: dark ? 'rgba(139,92,246,0.35)' : '#ddd6fe',
     amberFill: dark ? 'rgba(245,158,11,0.35)' : '#fde68a',
     downFill: dark ? 'rgba(34,197,94,0.35)' : '#bbf7d0',
   }

@@ -34,8 +34,10 @@ interface BHRow {
   industry: string
   week_changes: Record<string, number | null>
   total_change: number
-  latest_change: number
-  latest_ratio: number
+  latest_change: number | null
+  latest_ratio: number | null
+  latest_change_1000?: number | null
+  latest_ratio_1000?: number | null
   week_dates: string[]
   price?: { close: number; change: number; change_pct: number } | null
     capital_reduction_suspected?: boolean
@@ -88,6 +90,10 @@ function formatDate(d: string): string {
   return d
 }
 
+function formatRatio(v: number | null | undefined): string {
+  return v == null ? '—' : v.toFixed(2) + '%'
+}
+
 function ChangeCell({ value }: { value: number | null | undefined }) {
   if (value == null) return <td className="text-center text-slate-300 px-2 py-2 text-xs">—</td>
   if (value === 0) return <td className="text-center text-slate-400 px-2 py-2 text-xs">0.00</td>
@@ -118,8 +124,8 @@ function scoreStock(row: BHRow, weekDates: string[]): number {
     if ((changes[i] ?? 0) > 0) streak++; else break
   }
   score += streak * 5
-  score += Math.min((row.latest_change > 0 ? row.latest_change : 0) * 3, 20)
-  score += Math.min(row.latest_ratio * 0.2, 15)
+  score += Math.min(Math.max(row.latest_change ?? 0, 0) * 3, 20)
+  score += Math.min((row.latest_ratio ?? 0) * 0.2, 15)
   return Math.round(score * 10) / 10
 }
 
@@ -151,8 +157,9 @@ function calcTechnicalBonus(series: TechnicalPoint[] | undefined, params: Techni
 }
 
 function getDivergenceAlert(row: BHRow): string | null {
-  if (row.latest_change > 1 && row.total_change > 2) return '大股東持續買進'
-  if (row.latest_change < -1) return '大股東減持警示'
+  const latest = row.latest_change ?? 0
+  if (latest > 1 && row.total_change > 2) return '大股東持續買進'
+  if (latest < -1) return '大股東減持警示'
   return null
 }
 
@@ -235,7 +242,7 @@ function HolderPriceTable({ rows, weekDates, priceMap, priceDate, emptyMessage }
                 <td className={clsx('text-center px-2 py-2 text-xs font-bold', row.total_change > 0 ? 'text-red-600' : row.total_change < 0 ? 'text-green-600' : 'text-slate-400')}>
                   {row.total_change > 0 ? '+' : ''}{row.total_change.toFixed(2)}
                 </td>
-                <td className="text-center px-2 py-2 text-xs text-slate-700">{row.latest_ratio.toFixed(2)}%</td>
+                <td className="text-center px-2 py-2 text-xs text-slate-700">{formatRatio(row.latest_ratio)}</td>
                 <td className="text-center px-2 py-2 text-xs hidden md:table-cell">{rowPrice?.close ? rowPrice.close.toFixed(2) : '—'}</td>
                 <td className={clsx('text-center px-2 py-2 text-xs hidden md:table-cell', rowPrice && rowPrice.change > 0 ? 'text-red-600' : rowPrice && rowPrice.change < 0 ? 'text-green-600' : 'text-slate-400')}>
                   {rowPrice?.change != null ? (rowPrice.change > 0 ? '+' : '') + rowPrice.change.toFixed(2) : '—'}
@@ -294,13 +301,13 @@ function ScreenerWithSave({ market }: { market: Market }) {
   const filteredPool: BHRow[] = rows.filter(r =>
     shouldInclude(r) &&
     (industryFilter === '' || r.industry === industryFilter) &&
-    r.latest_ratio >= minRatio && r.latest_ratio <= maxRatio
+    r.latest_ratio !== null && r.latest_ratio >= minRatio && r.latest_ratio <= maxRatio
   )
 
   const recentWeeks = weekDates.slice(-3)
   const streakUpCount = filteredPool.filter(r => recentWeeks.length > 0 && recentWeeks.every(d => (r.week_changes[d] ?? 0) > 0)).length
   const streakDownCount = filteredPool.filter(r => recentWeeks.length > 0 && recentWeeks.every(d => (r.week_changes[d] ?? 0) < 0)).length
-  const avgRatio = filteredPool.length ? filteredPool.reduce((s, r) => s + r.latest_ratio, 0) / filteredPool.length : 0
+  const avgRatio = filteredPool.length ? filteredPool.reduce((s, r) => s + (r.latest_ratio ?? 0), 0) / filteredPool.length : 0
   let todayUpCount = 0, todayDownCount = 0
   for (const r of filteredPool) {
     const p = priceMap[r.stock_code] || r.price
@@ -308,7 +315,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
   }
 
   const baseScored: ScoredRow[] = filteredPool
-    .filter(r => r.total_change > 0 && r.latest_ratio > 10)
+    .filter(r => r.total_change > 0 && (r.latest_ratio ?? 0) > 10)
     .map(r => ({ ...r, score: scoreStock(r, weekDates) }))
     .sort((a, b) => b.score - a.score)
 
@@ -490,7 +497,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
                   <td className="px-3 py-2 text-slate-500 text-xs hidden md:table-cell whitespace-nowrap">{row.industry || '—'}</td>
                   {displayDates.map(d => <ChangeCell key={d} value={row.week_changes[d]} />)}
                   <td className="text-center px-2 py-2 text-xs font-bold text-red-600">+{row.total_change.toFixed(2)}</td>
-                  <td className="text-center px-2 py-2 text-xs text-slate-700">{row.latest_ratio.toFixed(2)}%</td>
+                  <td className="text-center px-2 py-2 text-xs text-slate-700">{formatRatio(row.latest_ratio)}</td>
                   <td className="text-center px-2 py-2">
                     <span className={clsx('inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-bold', row.score >= 50 ? 'bg-red-100 text-red-700' : row.score >= 30 ? 'bg-amber-100 text-amber-700' : 'bg-slate-100 text-slate-600')}>
                       <Star className="w-3 h-3" />{row.score}
@@ -545,8 +552,8 @@ function WeeklyChangesPanel({ market }: { market: Market }) {
   const rows: BHRow[] = data?.data || []
   const weekDates = data?.meta?.week_dates || (rows[0]?.week_dates || [])
   const filtered = rows
-    .filter(r => shouldInclude(r))
-    .sort((a, b) => type === 'increase' ? b.latest_change - a.latest_change : a.latest_change - b.latest_change)
+    .filter(r => shouldInclude(r) && r.latest_change !== null)
+    .sort((a, b) => type === 'increase' ? b.latest_change! - a.latest_change! : a.latest_change! - b.latest_change!)
     .slice(0, 20)
 
   const handleDownload = () => {
@@ -695,8 +702,8 @@ function DivergencePanel({ market }: { market: Market }) {
   let rows: BHRow[] = data?.data || []
   rows = rows.filter(r => shouldInclude(r))
   const weekDates = data?.meta?.week_dates || []
-  const strongBuy = rows.filter(r => { const rc = weekDates.slice(-3).map(d => r.week_changes[d] ?? 0); return rc.every(v => v > 0) && r.total_change > 3 && r.latest_ratio > 20 }).slice(0, 15)
-  const strongSell = rows.filter(r => r.latest_change < -2 && r.total_change < 0).sort((a, b) => a.latest_change - b.latest_change).slice(0, 10)
+  const strongBuy = rows.filter(r => { const rc = weekDates.slice(-3).map(d => r.week_changes[d] ?? 0); return rc.every(v => v > 0) && r.total_change > 3 && (r.latest_ratio ?? 0) > 20 }).slice(0, 15)
+  const strongSell = rows.filter(r => (r.latest_change ?? 0) < -2 && r.total_change < 0).sort((a, b) => a.latest_change! - b.latest_change!).slice(0, 10)
 
   const handleDownload = (list: BHRow[], label: string) => {
     if (!list.length) return

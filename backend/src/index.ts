@@ -4,6 +4,9 @@
  * Cloudflare Workers Backend
  */
 
+import { bigHolderColumns, bigHolderRatio, megaHolderRatio, ratioChange, round2, summarizeWeek, TOTAL_BRACKET } from "./holder-groups";
+import type { BigHolderSqlRow, BracketLike } from "./holder-groups";
+
 export interface Env {
   DB: D1Database;
   CACHE?: KVNamespace;
@@ -25,11 +28,19 @@ const HOLDER_CACHE_TTL = 7 * 86400;   // big-holder-changes / top-changes
 const PRICES_CACHE_TTL = 12 * 3600;   // /api/prices
 const LISTED_CODES_TTL = 7 * 86400;   // ISIN 上市/上櫃代碼表
 
+// 快取 key 前綴。大股東口徑（holder-groups.ts）改變時必須升版，避免讀到舊口徑的內容。
+// 升版後舊 key 不再被讀取，會依各自的 TTL 自然過期。
+const CACHE_PREFIX = {
+  bigHolderChanges: "bigholderchanges:v4:",
+  topChanges: "topchanges:v4:",
+  stockDetail: "stockdetail:v2:",
+} as const;
+
 // 清除所有依賴股權分散表或股價的彙總快取（新資料寫入後呼叫）
 async function invalidateHolderCaches(env: Env): Promise<number> {
   if (!env.CACHE) return 0;
   let n = 0;
-  for (const prefix of ["bigholderchanges:v3:", "topchanges:v3:"]) {
+  for (const prefix of [CACHE_PREFIX.bigHolderChanges, CACHE_PREFIX.topChanges]) {
     let cursor: string | undefined;
     for (;;) {
       const page = await env.CACHE.list({ prefix, cursor });
@@ -320,7 +331,7 @@ async function handleBigHolderChanges(request: Request, env: Env): Promise<Respo
   const industryFilter = url.searchParams.get("industry") || "";
   const etfOnly = url.searchParams.get("etf_only") === "1"; const debug = url.searchParams.get("debug") === "1"; const t0 = Date.now(); const timings: Record<string, number> = {};
 
-  const cacheKey = `bigholderchanges:v3:${market}:${limit}:${sort}:${weeks}:${includePrice ? "p" : "np"}:${industryFilter}:${etfOnly ? "etf" : ""}:${debug ? "dbg" : ""}`;
+  const cacheKey = `${CACHE_PREFIX.bigHolderChanges}${market}:${limit}:${sort}:${weeks}:${includePrice ? "p" : "np"}:${industryFilter}:${etfOnly ? "etf" : ""}:${debug ? "dbg" : ""}`;
   const cached = env.CACHE ? await env.CACHE.get(cacheKey) : null;
   if (cached) return new Response(cached, { headers: { ...CORS_HEADERS, "X-Cache": "HIT" } });
 
@@ -356,8 +367,7 @@ const datesResult = await env.DB.prepare(`SELECT DISTINCT date FROM holder_distr
 
     const sql = `
       SELECT hd.stock_code, si.stock_name, si.market, si.industry, hd.date,
-        SUM(CASE WHEN CAST(hd.bracket AS INTEGER) >= 10 AND CAST(hd.bracket AS INTEGER) != 17 THEN hd.ratio ELSE 0 END) as big_holder_ratio,
-            SUM(CASE WHEN CAST(hd.bracket AS INTEGER) = 17 THEN hd.holders ELSE 0 END) as total_holders, SUM(CASE WHEN CAST(hd.bracket AS INTEGER) = 17 THEN hd.shares ELSE 0 END) as total_shares
+        ${bigHolderColumns("hd")}
       FROM holder_distribution hd
       LEFT JOIN stock_info si ON hd.stock_code = si.stock_code
       WHERE hd.date IN (${datesList})
@@ -369,35 +379,35 @@ const datesResult = await env.DB.prepare(`SELECT DISTINCT date FROM holder_distr
     const rawResult = await env.DB.prepare(sql).all();
     const rawRows = rawResult.results || []; timings.sql = Date.now() - t0;
 
-    type StockEntry = { stock_code: string; stock_name: string; market: string; industry: string; ratioByDate: Record<string, number>; holdersByDate: Record<string, number>; sharesByDate: Record<string, number> };
+    type StockEntry = { stock_code: string; stock_name: string; market: string; industry: string; ratioByDate: Record<string, number | null>; megaByDate: Record<string, number | null>; hasDataByDate: Record<string, boolean>; holdersByDate: Record<string, number>; sharesByDate: Record<string, number> };
     const stockMap = new Map<string, StockEntry>();
     for (const rawRow of rawRows) {
-      const row = rawRow as { stock_code: string; stock_name: string; market: string; industry: string; date: string; big_holder_ratio: number; total_holders: number; total_shares: number };
+      const row = rawRow as unknown as { stock_code: string; stock_name: string; market: string; industry: string; date: string } & BigHolderSqlRow;
       const code = row.stock_code;
-      if (!stockMap.has(code)) stockMap.set(code, { stock_code: code, stock_name: row.stock_name || "", market: row.market || "", industry: row.industry || "", ratioByDate: {} , holdersByDate: {}, sharesByDate: {}});
+      if (!stockMap.has(code)) stockMap.set(code, { stock_code: code, stock_name: row.stock_name || "", market: row.market || "", industry: row.industry || "", ratioByDate: {}, megaByDate: {}, hasDataByDate: {}, holdersByDate: {}, sharesByDate: {}});
       const entry = stockMap.get(code) as StockEntry;
-      entry.ratioByDate[row.date] = Math.round((row.big_holder_ratio || 0) * 100) / 100;
+      entry.ratioByDate[row.date] = bigHolderRatio(row);
+      entry.megaByDate[row.date] = megaHolderRatio(row);
+      entry.hasDataByDate[row.date] = !!row.has_data;
       entry.holdersByDate[row.date] = row.total_holders || 0; entry.sharesByDate[row.date] = row.total_shares || 0;
     }
 
     const latestDate = weekDates[weekDates.length - 1]; const priorWeekDate = weekDates.length >= 2 ? weekDates[weekDates.length - 2] : prevDate;
-    const result: Array<{ stock_code: string; stock_name: string; market: string; industry: string; week_changes: Record<string, number | null>; total_change: number; latest_change: number; latest_ratio: number; week_dates: string[]; capital_reduction_suspected: boolean }> = [];
+    const result: Array<{ stock_code: string; stock_name: string; market: string; industry: string; week_changes: Record<string, number | null>; total_change: number; latest_change: number | null; latest_ratio: number | null; latest_change_1000: number | null; latest_ratio_1000: number | null; week_dates: string[]; capital_reduction_suspected: boolean }> = [];
 
     for (const [, stock] of stockMap) {
-      if (!stock.ratioByDate[latestDate]) continue;
+      // 最新一週完全沒有資料（未列入或全為 0，例如已下市）才略過；
+      // 只缺分級 12～15 的週保留該股，持股比回傳 null。
+      if (!stock.hasDataByDate[latestDate]) continue;
       const weekChanges: Record<string, number | null> = {};
       let totalChange = 0;
       for (let i = 0; i < weekDates.length; i++) {
         const d = weekDates[i];
-        const curr = stock.ratioByDate[d] ?? null;
-        const prev = i === 0 ? (stock.ratioByDate[prevDate] ?? null) : (stock.ratioByDate[weekDates[i - 1]] ?? null);
-        if (curr !== null && prev !== null) {
-          const change = Math.round((curr - prev) * 100) / 100;
-          weekChanges[d] = change;
-          totalChange += change;
-        } else weekChanges[d] = null;
+        const change = ratioChange(stock.ratioByDate[d], stock.ratioByDate[i === 0 ? prevDate : weekDates[i - 1]]);
+        weekChanges[d] = change;
+        if (change !== null) totalChange += change;
       }
-      result.push({ stock_code: stock.stock_code, stock_name: stock.stock_name, market: stock.market, industry: stock.industry, week_changes: weekChanges, total_change: Math.round(totalChange * 100) / 100, latest_change: weekChanges[latestDate] || 0, latest_ratio: stock.ratioByDate[latestDate] || 0, week_dates: weekDates, capital_reduction_suspected: (((stock.holdersByDate[latestDate] || 0) > 0 && (stock.holdersByDate[latestDate] || 0) < 100) || ((stock.sharesByDate[latestDate] || 0) > 0 && (stock.sharesByDate[priorWeekDate] || 0) > 0 && (stock.sharesByDate[latestDate] || 0) < (stock.sharesByDate[priorWeekDate] || 0) * 0.97)) });
+      result.push({ stock_code: stock.stock_code, stock_name: stock.stock_name, market: stock.market, industry: stock.industry, week_changes: weekChanges, total_change: round2(totalChange), latest_change: weekChanges[latestDate] ?? null, latest_ratio: stock.ratioByDate[latestDate] ?? null, latest_change_1000: ratioChange(stock.megaByDate[latestDate], stock.megaByDate[priorWeekDate]), latest_ratio_1000: stock.megaByDate[latestDate] ?? null, week_dates: weekDates, capital_reduction_suspected: (((stock.holdersByDate[latestDate] || 0) > 0 && (stock.holdersByDate[latestDate] || 0) < 100) || ((stock.sharesByDate[latestDate] || 0) > 0 && (stock.sharesByDate[priorWeekDate] || 0) > 0 && (stock.sharesByDate[latestDate] || 0) < (stock.sharesByDate[priorWeekDate] || 0) * 0.97)) });
     }
 
     timings.aggregate = Date.now() - t0; const listedCodes = await getListedCodesSet(env); timings.listedCodes = Date.now() - t0;
@@ -414,7 +424,7 @@ const datesResult = await env.DB.prepare(`SELECT DISTINCT date FROM holder_distr
       return codeSet.has(r.stock_code);
     });
 
-    if (sort === "latest_change") filteredResult.sort((a, b) => b.latest_change - a.latest_change);
+    if (sort === "latest_change") filteredResult.sort((a, b) => (b.latest_change ?? -Infinity) - (a.latest_change ?? -Infinity) || 0); // 無資料排最後
     else filteredResult.sort((a, b) => b.total_change - a.total_change);
     const topResult = filteredResult.slice(0, limit);
 
@@ -577,7 +587,7 @@ async function handleTopChanges(request: Request, env: Env): Promise<Response> {
   const type = url.searchParams.get("type") || "increase";
   const market = url.searchParams.get("market") || "all";
   const limit = Math.min(parseInt(url.searchParams.get("limit") || "20"), 50);
-  const cacheKey = `topchanges:v3:${type}:${market}:${limit}`;
+  const cacheKey = `${CACHE_PREFIX.topChanges}${type}:${market}:${limit}`;
   const cached = env.CACHE ? await env.CACHE.get(cacheKey) : null;
   if (cached) return new Response(cached, { headers: { ...CORS_HEADERS, "X-Cache": "HIT" } });
   try {
@@ -591,20 +601,20 @@ async function handleTopChanges(request: Request, env: Env): Promise<Response> {
     else if (market === "tpex") marketFilter = `AND (si.market = 'tpex' OR (COALESCE(si.market, '') = '' AND CAST(hd.stock_code AS INTEGER) >= 4000))`;
     else if (market === "etf") marketFilter = "AND hd.stock_code LIKE '0%'";
     else marketFilter = "AND hd.stock_code NOT LIKE '0%'";
-    const sql = `SELECT hd.stock_code, si.stock_name, si.market, si.industry, hd.date, SUM(CASE WHEN CAST(hd.bracket AS INTEGER) >= 10 AND CAST(hd.bracket AS INTEGER) != 17 THEN hd.ratio ELSE 0 END) as big_holder_ratio , SUM(CASE WHEN CAST(hd.bracket AS INTEGER) = 17 THEN hd.holders ELSE 0 END) as total_holders, SUM(CASE WHEN CAST(hd.bracket AS INTEGER) = 17 THEN hd.shares ELSE 0 END) as total_shares FROM holder_distribution hd LEFT JOIN stock_info si ON hd.stock_code = si.stock_code WHERE hd.date IN ('${latestDate}', '${prevDate}') ${marketFilter} GROUP BY hd.stock_code, hd.date ORDER BY hd.stock_code, hd.date ASC`;
+    const sql = `SELECT hd.stock_code, si.stock_name, si.market, si.industry, hd.date, ${bigHolderColumns("hd")} FROM holder_distribution hd LEFT JOIN stock_info si ON hd.stock_code = si.stock_code WHERE hd.date IN ('${latestDate}', '${prevDate}') ${marketFilter} GROUP BY hd.stock_code, hd.date ORDER BY hd.stock_code, hd.date ASC`;
     const rawResult = await env.DB.prepare(sql).all();
-    const byStock = new Map<string, { info: Record<string, string>; prev: number; curr: number; latestHolders: number; prevShares: number; currShares: number }>();
+    const byStock = new Map<string, { info: Record<string, string>; prev: number | null; curr: number | null; latestHolders: number; prevShares: number; currShares: number }>();
     for (const r of rawResult.results || []) {
-      const row = r as { stock_code: string; stock_name: string; market: string; industry: string; date: string; big_holder_ratio: number; total_holders: number; total_shares: number };
-      if (!byStock.has(row.stock_code)) byStock.set(row.stock_code, { info: { stock_name: row.stock_name || "", market: row.market || "", industry: row.industry || "" }, prev: 0, curr: 0, latestHolders: 0, prevShares: 0, currShares: 0 });
+      const row = r as unknown as { stock_code: string; stock_name: string; market: string; industry: string; date: string } & BigHolderSqlRow;
+      if (!byStock.has(row.stock_code)) byStock.set(row.stock_code, { info: { stock_name: row.stock_name || "", market: row.market || "", industry: row.industry || "" }, prev: null, curr: null, latestHolders: 0, prevShares: 0, currShares: 0 });
       const entry = byStock.get(row.stock_code)!;
-      if (row.date === prevDate) { entry.prev = row.big_holder_ratio || 0; entry.prevShares = row.total_shares || 0; }
-      else if (row.date === latestDate) { entry.curr = row.big_holder_ratio || 0; entry.latestHolders = row.total_holders || 0; entry.currShares = row.total_shares || 0; }
+      if (row.date === prevDate) { entry.prev = bigHolderRatio(row); entry.prevShares = row.total_shares || 0; }
+      else if (row.date === latestDate) { entry.curr = bigHolderRatio(row); entry.latestHolders = row.total_holders || 0; entry.currShares = row.total_shares || 0; }
     }
     const changes = [];
     for (const [code, entry] of byStock) {
-      if (entry.curr === 0) continue;
-      const change = Math.round((entry.curr - entry.prev) * 100) / 100;
+      const change = ratioChange(entry.curr, entry.prev);
+      if (change === null) continue; // 任一週無資料就無法計算週增減，不列入排行
       changes.push({ stock_code: code, ...entry.info, latest_week_change: change, latest_ratio: entry.curr, analysis_date: latestDate , capital_reduction_suspected: ((entry.latestHolders > 0 && entry.latestHolders < 100) || (entry.currShares > 0 && entry.prevShares > 0 && entry.currShares < entry.prevShares * 0.97))});
     }
     if (type === "increase") changes.sort((a, b) => b.latest_week_change - a.latest_week_change);
@@ -787,7 +797,7 @@ async function handleTdccCsv(lines: string[], firstCells: string[], dateParam: s
 async function handleStockDetail(request: Request, env: Env, stockCode: string): Promise<Response> {
   if (!stockCode || !/^[0-9A-Z]{4,8}$/i.test(stockCode)) return errorResponse("Invalid stock code");
   const code = stockCode.toUpperCase();
-  const cacheKey = `stockdetail:v1:${code}`;
+  const cacheKey = `${CACHE_PREFIX.stockDetail}${code}`;
   const cached = env.CACHE ? await env.CACHE.get(cacheKey) : null;
   if (cached) return new Response(cached, { headers: { ...CORS_HEADERS, "X-Cache": "HIT" } });
   try {
@@ -799,30 +809,34 @@ async function handleStockDetail(request: Request, env: Env, stockCode: string):
     const allNeeded = [...new Set([prevDate, ...weekDates])];
     const datesList = allNeeded.map(d => `'${d}'`).join(",");
     const sql = `
-      SELECT hd.date,
-        SUM(CASE WHEN CAST(hd.bracket AS INTEGER) >= 10 AND CAST(hd.bracket AS INTEGER) != 17 THEN hd.ratio ELSE 0 END) as big_holder_ratio,
-        SUM(CASE WHEN CAST(hd.bracket AS INTEGER) BETWEEN 4 AND 9 THEN hd.ratio ELSE 0 END) as mid_holder_ratio,
-        SUM(CASE WHEN CAST(hd.bracket AS INTEGER) BETWEEN 1 AND 3 THEN hd.ratio ELSE 0 END) as small_holder_ratio,
-        SUM(CASE WHEN CAST(hd.bracket AS INTEGER) = 17 THEN hd.holders ELSE 0 END) as total_holders, SUM(CASE WHEN CAST(hd.bracket AS INTEGER) = 17 THEN hd.shares ELSE 0 END) as total_shares,
-        si.stock_name, si.market, si.industry
+      SELECT hd.date, hd.bracket, hd.holders, hd.shares, hd.ratio, si.stock_name, si.market, si.industry
       FROM holder_distribution hd
       LEFT JOIN stock_info si ON hd.stock_code = si.stock_code
       WHERE hd.stock_code = ? AND hd.date IN (${datesList})
-      GROUP BY hd.date
       ORDER BY hd.date ASC
     `;
     const result = await env.DB.prepare(sql).bind(code).all();
-    const rows = result.results as Array<{ date: string; big_holder_ratio: number; mid_holder_ratio: number; small_holder_ratio: number; total_holders: number; total_shares: number; stock_name: string; market: string; industry: string }>;
-    if (!rows.length) return errorResponse("Stock not found", 404);
-    const stockName = rows[0]?.stock_name || "";
-    const market = rows[0]?.market || "";
-    const industry = rows[0]?.industry || "";
+    const rawRows = (result.results || []) as unknown as Array<BracketLike & { date: string; stock_name: string; market: string; industry: string }>;
+    if (!rawRows.length) return errorResponse("Stock not found", 404);
+    const stockName = rawRows[0].stock_name || "";
+    const market = rawRows[0].market || "";
+    const industry = rawRows[0].industry || "";
+    const rowsByDate = new Map<string, BracketLike[]>();
+    for (const r of rawRows) {
+      const list = rowsByDate.get(r.date);
+      if (list) list.push(r); else rowsByDate.set(r.date, [r]);
+    }
+    const rows = [...rowsByDate].map(([date, brackets]) => {
+      const total = brackets.find(b => Number(b.bracket) === TOTAL_BRACKET);
+      return { date, ...summarizeWeek(brackets), total_holders: total?.holders || 0, total_shares: total?.shares || 0 };
+    });
     const latestRow = rows[rows.length - 1];
     const prevRow = rows.find(r => r.date === prevDate) || rows[0];
-    const big_holder_trend = Math.round(((latestRow.big_holder_ratio || 0) - (prevRow?.big_holder_ratio || 0)) * 100) / 100;
-    const mid_holder_trend = Math.round(((latestRow.mid_holder_ratio || 0) - (prevRow?.mid_holder_ratio || 0)) * 100) / 100;
-    const small_holder_trend = Math.round(((latestRow.small_holder_ratio || 0) - (prevRow?.small_holder_ratio || 0)) * 100) / 100;
-    const total_holders = latestRow.total_holders || 0; const total_shares = latestRow.total_shares || 0; const prev_total_shares = prevRow.total_shares || 0;
+    const big_holder_trend = ratioChange(latestRow.big, prevRow.big);
+    const upper_holder_trend = ratioChange(latestRow.upper, prevRow.upper);
+    const mid_holder_trend = ratioChange(latestRow.mid, prevRow.mid);
+    const small_holder_trend = ratioChange(latestRow.small, prevRow.small);
+    const total_holders = latestRow.total_holders; const total_shares = latestRow.total_shares; const prev_total_shares = prevRow.total_shares;
     let price = null;
     try {
       // First try D1 stock_prices table (covers both TWSE and TPEX from scheduled job)
@@ -844,12 +858,12 @@ async function handleStockDetail(request: Request, env: Env, stockCode: string):
     } catch(e) { console.error('price fetch for stock detail error:', e); }
     const responseData = {
       stock_code: code, stock_name: stockName, market, industry,
-      big_holder_trend, mid_holder_trend, small_holder_trend, total_holders,
+      big_holder_trend, upper_holder_trend, mid_holder_trend, small_holder_trend, total_holders,
           capital_reduction_suspected: ((total_holders > 0 && total_holders < 100) || (total_shares > 0 && prev_total_shares > 0 && total_shares < prev_total_shares * 0.97)),
-      latest_ratio: latestRow.big_holder_ratio || 0,
+      latest_ratio: latestRow.big, latest_ratio_1000: latestRow.mega,
       price,
       week_dates: weekDates,
-      weekly_ratios: rows.map(r => ({ date: r.date, big: r.big_holder_ratio, mid: r.mid_holder_ratio, small: r.small_holder_ratio }))
+      weekly_ratios: rows.map(r => ({ date: r.date, big: r.big, mega: r.mega, upper: r.upper, mid: r.mid, small: r.small }))
     };
     const responseText = JSON.stringify(responseData);
     if (env.CACHE) await env.CACHE.put(cacheKey, responseText, { expirationTtl: 1800 });
@@ -990,7 +1004,7 @@ async function handleUpsertStock(request: Request, env: Env): Promise<Response> 
     // Invalidate cache for this stock
     if (env.CACHE) {
       await env.CACHE.delete(`dist:${code}`);
-      await env.CACHE.delete(`stockdetail:v1:${code}`);
+      await env.CACHE.delete(`${CACHE_PREFIX.stockDetail}${code}`);
       // Also clear big-holder-changes / top-changes caches
       await invalidateHolderCaches(env);
     }

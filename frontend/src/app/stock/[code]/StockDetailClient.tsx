@@ -5,6 +5,7 @@ import { ArrowLeft, AlertTriangle, TrendingUp, TrendingDown, Users, BarChart2, D
 import Link from 'next/link'
 import { HolderHeatmap } from '@/components/HolderHeatmap'
 import { TechnicalCharts } from '@/components/TechnicalCharts'
+import { ratioChange } from '@holder-groups'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://msh-api.tw-mywu.workers.dev'
 const fetcher = (url: string) => fetch(url).then(r => r.json())
@@ -35,14 +36,15 @@ interface StockSummary {
   stock_name: string
   market: string
   industry: string
-  big_holder_trend: number
-  mid_holder_trend: number
-  small_holder_trend: number
+  big_holder_trend: number | null
+  upper_holder_trend?: number | null
+  mid_holder_trend: number | null
+  small_holder_trend: number | null
   total_holders: number
-  latest_ratio: number
+  latest_ratio: number | null
   price?: { close: number; change: number; change_pct: number } | null
   week_dates: string[]
-  weekly_ratios: Array<{ date: string; big: number; mid: number; small: number }>
+  weekly_ratios: Array<{ date: string; big: number | null; upper?: number | null; mid: number | null; small: number | null }>
 }
 
 interface TechnicalPoint {
@@ -73,7 +75,12 @@ function formatDate(d: string): string {
   return d
 }
 
-function TrendBadge({ value, label }: { value: number; label: string }) {
+function formatRatio(v: number | null | undefined): string {
+  return v == null ? '—' : v.toFixed(2) + '%'
+}
+
+function TrendBadge({ value: raw, label }: { value: number | null | undefined; label: string }) {
+  const value = raw ?? 0
   const isPos = value > 0
   const isNeg = value < 0
   const colorClass = isPos ? 'text-red-600 bg-red-50 border-red-200' : isNeg ? 'text-green-600 bg-green-50 border-green-200' : 'text-slate-600 bg-slate-50 border-slate-200'
@@ -83,7 +90,7 @@ function TrendBadge({ value, label }: { value: number; label: string }) {
       <div className="text-xs text-slate-500 mb-2">{label}</div>
       <div className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-sm font-bold ${colorClass}`}>
         <span>{arrow}</span>
-        <span>{isPos ? '+' : ''}{value.toFixed(2)}%</span>
+        <span>{raw == null ? '無資料' : `${isPos ? '+' : ''}${value.toFixed(2)}%`}</span>
       </div>
     </div>
   )
@@ -170,8 +177,9 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
 
       {/* Summary Cards */}
       {summary && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
           <TrendBadge value={summary.big_holder_trend} label="大股東週增減" />
+          <TrendBadge value={summary.upper_holder_trend} label="中實戶週增減" />
           <TrendBadge value={summary.mid_holder_trend} label="中股東週增減" />
           <TrendBadge value={summary.small_holder_trend} label="小股東週增減" />
           <div className="bg-white rounded-xl border border-slate-200 p-4">
@@ -210,6 +218,7 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
                 <tr className="bg-slate-50 border-b border-slate-200">
                   <th className="text-left px-3 py-2 text-slate-600 font-medium">日期</th>
                   <th className="text-center px-3 py-2 text-slate-600 font-medium">大股東%</th>
+                  <th className="text-center px-3 py-2 text-slate-600 font-medium">中實戶%</th>
                   <th className="text-center px-3 py-2 text-slate-600 font-medium">中股東%</th>
                   <th className="text-center px-3 py-2 text-slate-600 font-medium">小股東%</th>
                 </tr>
@@ -217,20 +226,21 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
               <tbody className="divide-y divide-slate-100">
                 {[...summary.weekly_ratios].reverse().map((r, i, arr) => {
                   const prev = arr[i + 1]
-                  const bigDiff = prev ? Math.round((r.big - prev.big) * 100) / 100 : null
+                  const bigDiff = prev ? ratioChange(r.big, prev.big) : null
                   return (
                     <tr key={r.date} className="hover:bg-slate-50">
                       <td className="px-3 py-2 text-slate-600 font-medium">{formatDate(r.date)}</td>
                       <td className="px-3 py-2 text-center">
-                        <span className="font-bold text-slate-800">{r.big.toFixed(2)}%</span>
+                        <span className="font-bold text-slate-800">{formatRatio(r.big)}</span>
                         {bigDiff !== null && bigDiff !== 0 && (
                           <span className={`ml-1.5 text-xs ${bigDiff > 0 ? 'text-red-600' : 'text-green-600'}`}>
                             ({bigDiff > 0 ? '+' : ''}{bigDiff.toFixed(2)})
                           </span>
                         )}
                       </td>
-                      <td className="px-3 py-2 text-center text-slate-600">{r.mid.toFixed(2)}%</td>
-                      <td className="px-3 py-2 text-center text-slate-600">{r.small.toFixed(2)}%</td>
+                      <td className="px-3 py-2 text-center text-slate-600">{formatRatio(r.upper)}</td>
+                      <td className="px-3 py-2 text-center text-slate-600">{formatRatio(r.mid)}</td>
+                      <td className="px-3 py-2 text-center text-slate-600">{formatRatio(r.small)}</td>
                     </tr>
                   )
                 })}
