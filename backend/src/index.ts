@@ -1285,7 +1285,7 @@ const SATURDAY_PREWARM_CRON = "30 9 * * sat"; // 台灣時間週六 17:30（TDCC
 // ─── Cache Prewarm ───────────────────────────────────────────────────────────
 // 依前端實際使用的參數組合預先計算並寫入 KV，讓使用者不會碰到冷啟動。
 const PREWARM_QUERIES: string[] = [
-  "/api/big-holder-changes?market={m}&limit=5000&sort=total_change&weeks=12&include_price=1", // 起漲潛力 / 12週熱力圖 / 持股背離
+  "/api/big-holder-changes?market={m}&limit=5000&sort=total_change&weeks=12&include_price=1", // 起漲潛力 / 12週熱力圖 / 大股東動向
   "/api/big-holder-changes?market={m}&limit=5000&sort=latest_change&weeks=6&include_price=1", // 本週異動
   "/api/big-holder-changes?market={m}&limit=5000&sort=total_change&weeks=6&include_price=1",  // SkillDashboard
   "/api/big-holder-changes?market={m}&limit=5000&sort=total_change&weeks=6",                  // MarketTabs

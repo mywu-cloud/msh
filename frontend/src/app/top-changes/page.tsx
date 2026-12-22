@@ -197,7 +197,7 @@ function ScoringExplanation({ useResonance, kThreshold, volumeMultiplier }: { us
   )
 }
 
-// ─── 籌碼變化 + 股價 共用表格（本週異動 / 持股背離 皆使用） ─────────────────────
+// ─── 籌碼變化 + 股價 共用表格（本週異動 / 大股東動向 皆使用） ─────────────────────
 function HolderPriceTable({ rows, weekDates, priceMap, listDate, emptyMessage, totalLabel = '累計' }: {
   rows: BHRow[]
   weekDates: string[]
@@ -734,7 +734,7 @@ function HeatmapPanel({ market }: { market: Market }) {
   )
 }
 
-// ─── 股東人數背離警示 Panel ───────────────────────────────────────────────────
+// ─── 大股東動向 Panel ───────────────────────────────────────────────────
 function DivergencePanel({ market }: { market: Market }) {
   const { data, error, isLoading, mutate } = useSWR<BHResponse>(
     `${API_BASE}/api/big-holder-changes?market=${market}&limit=5000&sort=total_change&weeks=12&include_price=1`,
@@ -775,7 +775,7 @@ function DivergencePanel({ market }: { market: Market }) {
         ...displayDates.map(d => s.week_changes[d] ?? ''),
         s.total_change, s.latest_ratio, p?.close ?? '', p?.change ?? '', p?.change_pct ?? '']
     })
-    downloadCSV(`持股背離_${label}_${market}.csv`, headers, csvRows)
+    downloadCSV(`大股東動向_${label}_${market}.csv`, headers, csvRows)
   }
 
   return (
@@ -922,7 +922,7 @@ const PANELS: { id: Panel; label: string; icon: React.ElementType; desc: string 
   { id: 'screener', label: '起漲潛力', icon: Target, desc: '上市/上櫃各Top 20評分標的' },
   { id: 'weekly', label: '本週異動', icon: TrendingUp, desc: '本週主力大幅買賣標的' },
   { id: 'heatmap', label: '12週熱力圖', icon: Flame, desc: '逐週增減一覽，依近3週排序' },
-  { id: 'divergence', label: '持股背離', icon: Users, desc: '大股東買賣強度警示' },
+  { id: 'divergence', label: '大股東動向', icon: Users, desc: '持續買進與減持警示' },
   { id: 'history', label: '回測追蹤', icon: History, desc: '起漲潛力歷史快照回測' },
 ]
 
@@ -939,7 +939,7 @@ export default function TopChangesPage() {
     <div className="max-w-7xl mx-auto space-y-4">
       <div>
         <h1 className="text-2xl font-bold text-slate-900">大股東籌碼集中度分析</h1>
-        <p className="text-sm text-slate-500 mt-1">起漲潛力標的篩選 · 12週籌碼熱力圖 · 持股背離警示 · 回測追蹤</p>
+        <p className="text-sm text-slate-500 mt-1">起漲潛力標的篩選 · 12週籌碼熱力圖 · 大股東動向 · 回測追蹤</p>
       </div>
 
       <HolderNote />
