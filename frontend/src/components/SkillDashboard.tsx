@@ -21,8 +21,10 @@ interface BigHolderRow {
   industry: string
   week_changes: Record<string, number | null>
   total_change: number
-  latest_change: number
-  latest_ratio: number
+  latest_change: number | null
+  latest_ratio: number | null
+  latest_change_1000?: number | null
+  latest_ratio_1000?: number | null
   week_dates: string[]
   is_etf?: boolean
     capital_reduction_suspected?: boolean
@@ -190,7 +192,7 @@ function StockTable({ rows, weekDates, startIndex, sortKey, sortDir, onSort, has
                 <td className={`text-center px-2 py-2 text-xs font-bold ${isTotalPos ? 'text-red-600' : isTotalNeg ? 'text-green-600' : 'text-slate-600'}`}>
                   {row.total_change > 0 ? '+' : ''}{row.total_change.toFixed(2)}
                 </td>
-                <td className="text-center px-2 py-2 text-slate-700 text-xs font-medium">{row.latest_ratio.toFixed(2)}%{row.capital_reduction_suspected && <span title="疑似減資或股權結構調整：集保股權分散表顯示總股數或總股東人數與前一週相比出現異常變化，本欄位數值暫不具參考性" className="ml-1 text-amber-500 cursor-help">※</span>}</td>
+                <td className="text-center px-2 py-2 text-slate-700 text-xs font-medium">{row.latest_ratio == null ? '—' : row.latest_ratio.toFixed(2) + '%'}{row.capital_reduction_suspected && <span title="疑似減資或股權結構調整：集保股權分散表顯示總股數或總股東人數與前一週相比出現異常變化，本欄位數值暫不具參考性" className="ml-1 text-amber-500 cursor-help">※</span>}</td>
                 {hasPrice && <PriceCell price={priceMap[row.stock_code] || row.price} />}
               </tr>
             )
@@ -272,14 +274,14 @@ export function SkillDashboard({ market, searchQuery, industry = '', concept = '
       if (sortKey === 'rank' || sortKey === 'total_change') { av = a.total_change; bv = b.total_change }
       else if (sortKey === 'stock_code') { av = a.stock_code; bv = b.stock_code }
       else if (sortKey === 'industry') { av = a.industry || ''; bv = b.industry || '' }
-      else if (sortKey === 'latest_change') { av = a.latest_change; bv = b.latest_change }
-      else if (sortKey === 'latest_ratio') { av = a.latest_ratio; bv = b.latest_ratio }
+      else if (sortKey === 'latest_change') { av = a.latest_change ?? -Infinity; bv = b.latest_change ?? -Infinity }
+      else if (sortKey === 'latest_ratio') { av = a.latest_ratio ?? -Infinity; bv = b.latest_ratio ?? -Infinity }
       else if (sortKey === 'price_close') { av = a.price?.close ?? 0; bv = b.price?.close ?? 0 }
       else if (sortKey === 'price_change') { av = a.price?.change ?? 0; bv = b.price?.change ?? 0 }
       else if (sortKey === 'price_change_pct') { av = a.price?.change_pct ?? 0; bv = b.price?.change_pct ?? 0 }
       else if (weekDates.includes(sortKey)) { av = a.week_changes[sortKey] ?? 0; bv = b.week_changes[sortKey] ?? 0 }
       if (typeof av === 'string' && typeof bv === 'string') return sortDir === 'asc' ? av.localeCompare(bv) : bv.localeCompare(av)
-      const diff = (av as number) - (bv as number)
+      const diff = av === bv ? 0 : (av as number) - (bv as number) // 避免兩個 -Infinity 相減得 NaN
       return sortDir === 'asc' ? diff : -diff
     })
   }
