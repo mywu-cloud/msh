@@ -5,7 +5,9 @@ import useSWR from 'swr'
 import Link from 'next/link'
 import { TrendingUp, TrendingDown, AlertTriangle, Target, Flame, Users, Star, Download, Save, History, Zap } from 'lucide-react'
 import clsx from 'clsx'
-import { scoreStock } from '@/lib/scoring'
+import { getSignals, isSustainedBuying, scoreStock, SCORE_VERSION } from '@/lib/scoring'
+import type { SignalTone } from '@/lib/scoring'
+import { HolderNote } from '@/components/HolderNote'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://msh-api.tw-mywu.workers.dev'
 const fetcher = (url: string) => fetch(url).then(r => r.json())
@@ -143,11 +145,10 @@ function calcTechnicalBonus(series: TechnicalPoint[] | undefined, params: Techni
   return { bonus, signals }
 }
 
-function getDivergenceAlert(row: BHRow): string | null {
-  const latest = row.latest_change ?? 0
-  if (latest > 1 && row.total_change > 2) return '大股東持續買進'
-  if (latest < -1) return '大股東減持警示'
-  return null
+const SIGNAL_STYLE: Record<SignalTone, { className: string; icon: React.ElementType }> = {
+  up: { className: 'bg-red-50 text-red-600', icon: Flame },
+  down: { className: 'bg-green-50 text-green-600', icon: AlertTriangle },
+  warn: { className: 'bg-amber-50 text-amber-600', icon: AlertTriangle },
 }
 
 function isEtf(code: string): boolean {
@@ -176,6 +177,8 @@ function ScoringExplanation({ useResonance, kThreshold, volumeMultiplier }: { us
     <div className="mx-4 mt-3 mb-1 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-2">
       <p className="font-semibold text-slate-700">評分邏輯說明</p>
       <p>基礎籌碼分數：12週大股東持股比累計變動 × 2（最高30分）＋ 連續增持週數 × 5（最多計3週，最高15分；無資料的週視為中斷）＋ 最新一週變動 × 3（僅正值計分，最高20分）＋ 最新持股比 × 0.2（最高15分）。此分數僅反映大股東籌碼集中度變化，不含股價或技術面因素。</p>
+      <p>入選條件：12週累計變動 &gt; 0 且最新持股比 &gt; 10%。大股東＝持股超過 400 張（集保分級 12～15，不含差異數調整與合計）；滿分 80 分。</p>
+      <p>信號標籤：連增 ≥ 3 週且 12 週累計 &gt; 2 個百分點為「大股東持續買進」；最新一週 ≥ +1 個百分點為「單週大增，留意漲幅已反映」；連增 ≥ 8 週為「連增過久」；最新一週 &lt; −1 個百分點為「大股東減持警示」。</p>
       <p>篩選排除：無產業別、ETF、存託憑證、創新板股票、已下市、特別股（以證券代碼格式判斷，例如4位數字加英文字母）；創新板股票並以名稱結尾「-創」或「-KY創」輔助排除（因部分創新板個股產業別欄位未標示為「創新板股票」）。</p>
       {useResonance ? (
         <p>技術指標共振加分（僅套用於籌碼分數前60名候選股，目前門檻：K值≤{kThreshold}、當日量能≥5日均量的{volumeMultiplier}倍）：KD黃金交叉且K值處於低檔（≤門檻）+10分；MACD柱狀圖由負轉正 +10分；成交量放大達門檻倍數以上 +10分，三項最高共+30分。若無法取得該股技術資料，此項加分以0分計。</p>
@@ -187,12 +190,13 @@ function ScoringExplanation({ useResonance, kThreshold, volumeMultiplier }: { us
 }
 
 // ─── 籌碼變化 + 股價 共用表格（本週異動 / 持股背離 皆使用） ─────────────────────
-function HolderPriceTable({ rows, weekDates, priceMap, priceDate, emptyMessage }: {
+function HolderPriceTable({ rows, weekDates, priceMap, priceDate, emptyMessage, totalLabel = '累計' }: {
   rows: BHRow[]
   weekDates: string[]
   priceMap: Record<string, { close: number; change: number; change_pct: number }>
   priceDate: string
   emptyMessage: string
+  totalLabel?: string
 }) {
   const displayDates = weekDates.slice(-6)
   if (rows.length === 0) return <div className="text-sm text-slate-400 py-4 text-center">{emptyMessage}</div>
@@ -205,7 +209,7 @@ function HolderPriceTable({ rows, weekDates, priceMap, priceDate, emptyMessage }
             <th className="text-left px-3 py-2 text-slate-500 font-medium">股票</th>
             <th className="text-left px-3 py-2 text-slate-500 font-medium hidden md:table-cell whitespace-nowrap">產業</th>
             {displayDates.map(d => <th key={d} className="text-center px-2 py-2 text-slate-500 font-medium text-xs">{formatDate(d)}</th>)}
-            <th className="text-center px-2 py-2 text-slate-500 font-medium text-xs">累計</th>
+            <th className="text-center px-2 py-2 text-slate-500 font-medium text-xs whitespace-nowrap">{totalLabel}</th>
             <th className="text-center px-2 py-2 text-slate-500 font-medium text-xs">持有%</th>
             <th className="text-center px-2 py-2 text-slate-500 font-medium text-xs hidden md:table-cell whitespace-nowrap">{priceDate ? priceDate + ' 收盤' : '收盤'}</th>
             <th className="text-center px-2 py-2 text-slate-500 font-medium text-xs hidden md:table-cell">漲跌</th>
@@ -356,7 +360,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
       ...recentDates.map(d => row.week_changes[d] ?? ''),
       row.total_change, row.latest_ratio, row.score, row.techBonus, row.techSignals.join('/'),
       (priceMap[row.stock_code] || row.price)?.close ?? '', (priceMap[row.stock_code] || row.price)?.change_pct ?? '',
-      getDivergenceAlert(row) || ''
+      getSignals(row, weekDates).map(s => s.label).join('/')
     ])
     downloadCSV(`起漲潛力Top20_${market}_${new Date().toISOString().slice(0,10)}.csv`, headers, csvRows)
   }
@@ -369,6 +373,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
       const payload = {
         snapshot_date: latestDate,
         market: market,
+        score_version: SCORE_VERSION,
         stocks: scored.map(r => ({
           stock_code: r.stock_code, stock_name: r.stock_name, industry: r.industry,
           score: r.score, total_change: r.total_change, latest_ratio: r.latest_ratio,
@@ -471,7 +476,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
           <tbody className="divide-y divide-slate-100">
             {scored.map((row, idx) => {
               const rowPrice = priceMap[row.stock_code] || row.price || null
-              const alert = getDivergenceAlert(row)
+              const signals = getSignals(row, weekDates)
               return (
                 <tr key={row.stock_code} className="hover:bg-slate-50 transition-colors">
                   <td className="px-3 py-2 text-slate-400 text-xs">{idx + 1}</td>
@@ -504,7 +509,11 @@ function ScreenerWithSave({ market }: { market: Market }) {
                   </td>
                   <td className="text-center px-2 py-2 text-xs">
                     <div className="flex flex-col items-center gap-0.5">
-                      {alert ? <span className={clsx('inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-medium whitespace-nowrap', alert.includes('買進') ? 'bg-red-50 text-red-600' : 'bg-green-50 text-green-600')}>{alert.includes('買進') ? <Flame className="w-3 h-3" /> : <AlertTriangle className="w-3 h-3" />}{alert}</span> : '—'}
+                      {signals.length === 0 && '—'}
+                      {signals.map(sig => {
+                        const { className, icon: Icon } = SIGNAL_STYLE[sig.tone]
+                        return <span key={sig.label} className={clsx('inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-medium whitespace-nowrap', className)}><Icon className="w-3 h-3" />{sig.label}</span>
+                      })}
                       {row.techSignals.length > 0 && (
                         <span className="text-xs text-blue-500 whitespace-nowrap">{row.techSignals.join('/')}</span>
                       )}
@@ -674,7 +683,7 @@ function HeatmapPanel({ market }: { market: Market }) {
 // ─── 股東人數背離警示 Panel ───────────────────────────────────────────────────
 function DivergencePanel({ market }: { market: Market }) {
   const { data, isLoading } = useSWR<BHResponse>(
-    `${API_BASE}/api/big-holder-changes?market=${market}&limit=5000&sort=total_change&weeks=6&include_price=1`,
+    `${API_BASE}/api/big-holder-changes?market=${market}&limit=5000&sort=total_change&weeks=12&include_price=1`,
     fetcher, { revalidateOnFocus: false }
   )
   const { data: pricesData } = useSWR<{ trade_date: string; data: Record<string, { close: number; change: number; change_pct: number }> }>(
@@ -689,13 +698,20 @@ function DivergencePanel({ market }: { market: Market }) {
   let rows: BHRow[] = data?.data || []
   rows = rows.filter(r => shouldInclude(r))
   const weekDates = data?.meta?.week_dates || []
-  const strongBuy = rows.filter(r => { const rc = weekDates.slice(-3).map(d => r.week_changes[d] ?? 0); return rc.every(v => v > 0) && r.total_change > 3 && (r.latest_ratio ?? 0) > 20 }).slice(0, 15)
-  const strongSell = rows.filter(r => (r.latest_change ?? 0) < -2 && r.total_change < 0).sort((a, b) => a.latest_change! - b.latest_change!).slice(0, 10)
+  // 與「起漲潛力」的同名標籤使用同一條件（12 週資料）
+  const strongBuy = rows.filter(r => isSustainedBuying(r, weekDates)).slice(0, 15)
+  // 減持警示維持以近 6 週累計判斷
+  const recent6 = weekDates.slice(-6)
+  const strongSell = rows
+    .map(r => ({ ...r, total_change: Math.round(recent6.reduce((s, d) => s + (r.week_changes[d] ?? 0), 0) * 100) / 100 }))
+    .filter(r => (r.latest_change ?? 0) < -2 && r.total_change < 0)
+    .sort((a, b) => a.latest_change! - b.latest_change!)
+    .slice(0, 10)
 
-  const handleDownload = (list: BHRow[], label: string) => {
+  const handleDownload = (list: BHRow[], label: string, totalLabel: string) => {
     if (!list.length) return
     const displayDates = weekDates.slice(-6)
-    const headers = ['股票代號', '股票名稱', '市場', '產業', ...displayDates.map(d => formatDate(d)), '累計', '大股東持有%', `${priceDate || ''}收盤`, '漲跌', '漲跌幅']
+    const headers = ['股票代號', '股票名稱', '市場', '產業', ...displayDates.map(d => formatDate(d)), totalLabel, '大股東持有%', `${priceDate || ''}收盤`, '漲跌', '漲跌幅']
     const csvRows = list.map(s => {
       const p = priceMap[s.stock_code] || s.price || null
       return [s.stock_code, s.stock_name || '', s.market || '', s.industry || '',
@@ -709,64 +725,78 @@ function DivergencePanel({ market }: { market: Market }) {
     <div className="space-y-4">
       <div>
         <div className="flex items-center justify-between mb-2">
-          <h3 className="text-sm font-semibold text-red-700 flex items-center gap-1.5"><Flame className="w-4 h-4" />大股東持續買進（近3週均增持）</h3>
+          <h3 className="text-sm font-semibold text-red-700 flex items-center gap-1.5"><Flame className="w-4 h-4" />大股東持續買進（連增≥3週且12週累計&gt;2個百分點）</h3>
           {strongBuy.length > 0 && (
-            <button onClick={() => handleDownload(strongBuy, '持續買進')} className="flex items-center gap-1 px-2 py-1 text-xs text-slate-500 hover:text-primary-600 hover:bg-slate-50 rounded">
+            <button onClick={() => handleDownload(strongBuy, '持續買進', '12週累計')} className="flex items-center gap-1 px-2 py-1 text-xs text-slate-500 hover:text-primary-600 hover:bg-slate-50 rounded">
               <Download className="w-3 h-3" />CSV下載
             </button>
           )}
         </div>
-        <HolderPriceTable rows={strongBuy} weekDates={weekDates} priceMap={priceMap} priceDate={priceDate} emptyMessage="暫無符合條件標的" />
+        <HolderPriceTable totalLabel="12週累計" rows={strongBuy} weekDates={weekDates} priceMap={priceMap} priceDate={priceDate} emptyMessage="暫無符合條件標的" />
       </div>
       <div className="border-t border-slate-200 pt-4">
         <div className="flex items-center justify-between mb-2">
           <h3 className="text-sm font-semibold text-green-700 flex items-center gap-1.5"><AlertTriangle className="w-4 h-4" />大股東減持警示（本週大幅賣出）</h3>
           {strongSell.length > 0 && (
-            <button onClick={() => handleDownload(strongSell, '減持警示')} className="flex items-center gap-1 px-2 py-1 text-xs text-slate-500 hover:text-primary-600 hover:bg-slate-50 rounded">
+            <button onClick={() => handleDownload(strongSell, '減持警示', '6週累計')} className="flex items-center gap-1 px-2 py-1 text-xs text-slate-500 hover:text-primary-600 hover:bg-slate-50 rounded">
               <Download className="w-3 h-3" />CSV下載
             </button>
           )}
         </div>
-        <HolderPriceTable rows={strongSell} weekDates={weekDates} priceMap={priceMap} priceDate={priceDate} emptyMessage="本週無大幅減持標的" />
+        <HolderPriceTable totalLabel="6週累計" rows={strongSell} weekDates={weekDates} priceMap={priceMap} priceDate={priceDate} emptyMessage="本週無大幅減持標的" />
       </div>
     </div>
   )
 }
 
 // ─── 回測歷史 Panel ───────────────────────────────────────────────────────────
-interface SnapshotDate { snapshot_date: string; market: string; count: number }
-interface SnapshotRow { id: number; snapshot_date: string; market: string; stock_code: string; stock_name: string; industry: string; score: number; total_change: number; latest_ratio: number; latest_change: number; close_price: number; change_pct: number }
+interface SnapshotDate { snapshot_date: string; market: string; score_version?: number; count: number }
+interface SnapshotRow { id: number; score_version?: number; snapshot_date: string; market: string; stock_code: string; stock_name: string; industry: string; score: number; total_change: number; latest_ratio: number; latest_change: number; close_price: number; change_pct: number }
+
+// 沒有 score_version 的資料一律視為 v1
+const versionOf = (x: { score_version?: number }): number => x.score_version ?? 1
+const VERSION_DESC: Record<number, string> = {
+  1: 'v1 舊制：大股東＝超過 100 張，連增週數無上限',
+  2: 'v2 新制：大股東＝超過 400 張，連增最多計 3 週（滿分 80）',
+}
+
+function VersionBadge({ version }: { version: number }) {
+  return <span title={VERSION_DESC[version]} className={clsx('inline-flex px-1.5 py-0.5 rounded text-xs font-bold', version === SCORE_VERSION ? 'bg-blue-50 text-blue-600' : 'bg-slate-100 text-slate-600')}>v{version}</span>
+}
 
 function HistoryPanel() {
   const [selectedDate, setSelectedDate] = useState('')
   const [selectedMarket, setSelectedMarket] = useState('all')
+  const [selectedVersion, setSelectedVersion] = useState<number>(SCORE_VERSION)
   const { data: histMeta } = useSWR<{ dates: SnapshotDate[] }>(`${API_BASE}/api/screener-history?limit=1`, fetcher, { revalidateOnFocus: false })
   const dates = histMeta?.dates || []
   const { data: histData, isLoading } = useSWR<{ data: SnapshotRow[] }>(
-    selectedDate ? `${API_BASE}/api/screener-history?date=${selectedDate}&market=${selectedMarket}&limit=100` : null,
+    selectedDate ? `${API_BASE}/api/screener-history?date=${selectedDate}&market=${selectedMarket}&score_version=${selectedVersion}&limit=100` : null,
     fetcher, { revalidateOnFocus: false }
   )
-  const rows = histData?.data || []
+  // 一次只顯示單一計分版本，兩版分數不混排
+  const rows = (histData?.data || []).filter(r => versionOf(r) === selectedVersion)
 
   const handleDownload = () => {
     if (!rows.length) return
-    const headers = ['快照日期', '市場', '股票代號', '股票名稱', '產業', '評分', '累計增幅', '持有%', '本週變化', '收盤價', '漲跌%']
-    const csvRows = rows.map(r => [r.snapshot_date, r.market, r.stock_code, r.stock_name, r.industry, r.score, r.total_change, r.latest_ratio, r.latest_change, r.close_price, r.change_pct])
-    downloadCSV(`起漲潛力歷史_${selectedDate}_${selectedMarket}.csv`, headers, csvRows)
+    const headers = ['快照日期', '市場', '計分版本', '股票代號', '股票名稱', '產業', '評分', '累計增幅', '持有%', '本週變化', '收盤價', '漲跌%']
+    const csvRows = rows.map(r => [r.snapshot_date, r.market, `v${versionOf(r)}`, r.stock_code, r.stock_name, r.industry, r.score, r.total_change, r.latest_ratio, r.latest_change, r.close_price, r.change_pct])
+    downloadCSV(`起漲潛力歷史_${selectedDate}_${selectedMarket}_v${selectedVersion}.csv`, headers, csvRows)
   }
 
   return (
     <div className="space-y-4">
       <div>
         <h3 className="text-sm font-semibold text-slate-700 mb-1 flex items-center gap-1.5"><History className="w-4 h-4" />起漲潛力歷史快照</h3>
-        <p className="text-xs text-slate-400 mb-3">每週儲存的起漲潛力選股，可用於回測績效追蹤</p>
+        <p className="text-xs text-slate-400 mb-2">每週儲存的起漲潛力選股，可用於回測績效追蹤</p>
+        <p className="text-xs text-slate-600 mb-3 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200">計分版本 v1 與 v2 的大股東定義和計分方式不同，<b>分數、持有% 與累計增幅都不可跨版本比較</b>，請只在同一版本內比較。</p>
         {dates.length === 0 && <div className="text-sm text-slate-400 py-4 text-center">尚無歷史快照。請先在「起漲潛力」面板點擊「儲存本週選股」</div>}
         {dates.length > 0 && (
           <div className="flex flex-wrap gap-2 mb-4">
             {dates.map(d => (
-              <button key={d.snapshot_date + d.market} onClick={() => { setSelectedDate(d.snapshot_date); setSelectedMarket(d.market) }}
-                className={clsx('px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors', selectedDate === d.snapshot_date && selectedMarket === d.market ? 'bg-primary-600 text-white border-primary-600' : 'bg-white text-slate-600 border-slate-200 hover:border-primary-400')}>
-                {formatDate(d.snapshot_date)} {d.market === 'twse' ? '上市' : d.market === 'tpex' ? '上櫃' : d.market} ({d.count}檔)
+              <button key={d.snapshot_date + d.market + versionOf(d)} onClick={() => { setSelectedDate(d.snapshot_date); setSelectedMarket(d.market); setSelectedVersion(versionOf(d)) }}
+                className={clsx('px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors', selectedDate === d.snapshot_date && selectedMarket === d.market && selectedVersion === versionOf(d) ? 'bg-primary-600 text-white border-primary-600' : 'bg-white text-slate-600 border-slate-200 hover:border-primary-400')}>
+                {formatDate(d.snapshot_date)} {d.market === 'twse' ? '上市' : d.market === 'tpex' ? '上櫃' : d.market} ({d.count}檔) · v{versionOf(d)}
               </button>
             ))}
           </div>
@@ -776,7 +806,7 @@ function HistoryPanel() {
       {!isLoading && selectedDate && rows.length > 0 && (
         <div>
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs text-slate-500">{formatDate(selectedDate)} 共 {rows.length} 檔</span>
+            <span className="text-xs text-slate-500 flex items-center gap-1.5 flex-wrap">{formatDate(selectedDate)} 共 {rows.length} 檔 <VersionBadge version={selectedVersion} />{VERSION_DESC[selectedVersion]}</span>
             <button onClick={handleDownload} className="flex items-center gap-1 px-2 py-1 text-xs text-slate-500 hover:text-primary-600 hover:bg-slate-50 rounded">
               <Download className="w-3 h-3" />CSV下載
             </button>
@@ -788,7 +818,7 @@ function HistoryPanel() {
                   <th className="text-left px-3 py-2 text-slate-500 font-medium">#</th>
                   <th className="text-left px-3 py-2 text-slate-500 font-medium">股票</th>
                   <th className="text-left px-3 py-2 text-slate-500 font-medium hidden md:table-cell">產業</th>
-                  <th className="text-center px-2 py-2 text-slate-500 font-medium">評分</th>
+                  <th className="text-center px-2 py-2 text-slate-500 font-medium">評分 (v{selectedVersion})</th>
                   <th className="text-center px-2 py-2 text-slate-500 font-medium">累計增幅</th>
                   <th className="text-center px-2 py-2 text-slate-500 font-medium">持有%</th>
                   <th className="text-center px-2 py-2 text-slate-500 font-medium">收盤</th>
@@ -854,6 +884,8 @@ export default function TopChangesPage() {
         <h1 className="text-2xl font-bold text-slate-900">大股東籌碼集中度分析</h1>
         <p className="text-sm text-slate-500 mt-1">起漲潛力標的篩選 · 12週籌碼熱力圖 · 持股背離警示 · 回測追蹤</p>
       </div>
+
+      <HolderNote />
 
       <div className="grid grid-cols-3 md:grid-cols-5 gap-2">
         {PANELS.map(p => {

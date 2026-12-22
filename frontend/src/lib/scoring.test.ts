@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { countStreak, scoreStock, streakScore } from './scoring'
+import { countStreak, getSignals, scoreStock, streakScore } from './scoring'
 
 const WEEKS = Array.from({ length: 12 }, (_, i) => `w${String(i + 1).padStart(2, '0')}`)
 
@@ -49,4 +49,21 @@ test('最新一週為 0：連增中斷', () => {
 
 test('各項上限：30 + 15 + 20 + 15 = 80', () => {
   assert.equal(scoreStock(makeRow(Array(12).fill(10), { total_change: 120, latest_ratio: 95 }), WEEKS), 80)
+})
+
+const labels = (changes: (number | null)[], total_change: number) => getSignals(makeRow(changes, { total_change }), WEEKS).map(s => s.label)
+
+test('標籤：持續買進需連增 >= 3 週且累計 > 2', () => {
+  assert.deepEqual(labels([0.5, 0.5, 0.5], 2.01), ['大股東持續買進'])
+  assert.deepEqual(labels([0.5, 0.5, 0.5], 2), [])
+  assert.deepEqual(labels([0.5, 0.5], 5), [])
+})
+
+test('標籤：單週 >= 1 個百分點、連增 >= 8 週、減持、null', () => {
+  assert.deepEqual(labels([1], 1), ['單週大增，留意漲幅已反映'])
+  assert.deepEqual(labels([0.99], 1), [])
+  assert.deepEqual(labels(Array(8).fill(0.1), 0.8), ['連增過久'])
+  assert.deepEqual(labels(Array(7).fill(0.1), 0.7), [])
+  assert.deepEqual(labels([-1.01], 5), ['大股東減持警示'])
+  assert.deepEqual(labels([null], 5), [])
 })

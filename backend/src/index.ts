@@ -309,6 +309,7 @@ async function initDb(env: Env): Promise<void> {
         latest_change REAL,
         close_price REAL,
         change_pct REAL,
+        score_version INTEGER NOT NULL DEFAULT 1,
         created_at TEXT DEFAULT (datetime('now'))
       )
     `).run();
@@ -640,6 +641,10 @@ async function handleSearch(request: Request, env: Env): Promise<Response> {
   } catch (err) { return errorResponse("Search failed", 500); }
 }
 
+// 目前寫入的計分版本：1 = 舊制（>100 張、連增無上限），2 = 新制（>400 張、連增最多計 3 週）。
+// 需與 frontend/src/lib/scoring.ts 的 SCORE_VERSION 一致。
+const SCORE_VERSION = 2;
+
 // ─── handleScreenerSnapshot (POST) ──────────────────────────────────────────
 async function handleScreenerSnapshot(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") return errorResponse("Method Not Allowed", 405);
@@ -648,26 +653,31 @@ async function handleScreenerSnapshot(request: Request, env: Env): Promise<Respo
     const body = await request.json() as {
       snapshot_date: string;
       market: string;
+      score_version?: number;
       stocks: Array<{
         stock_code: string; stock_name?: string; industry?: string;
         score: number; total_change: number; latest_ratio: number;
-        latest_change: number; close_price?: number; change_pct?: number;
+        latest_change: number | null; close_price?: number; change_pct?: number;
       }>;
     };
     if (!body.snapshot_date || !body.stocks?.length) return errorResponse("snapshot_date and stocks required");
 
-    // Delete existing snapshot for same date+market to allow re-save
-    await env.DB.prepare("DELETE FROM screener_snapshots WHERE snapshot_date = ? AND market = ?").bind(body.snapshot_date, body.market).run();
+    // 舊分頁算出的是舊制分數，不可混入新版本
+    if (body.score_version !== SCORE_VERSION) return errorResponse("頁面版本過舊，請重新整理後再儲存", 409);
 
-    const stmts: D1PreparedStatement[] = [];
+    // 重存只取代同日期、同市場、同計分版本的快照，不動其他版本的資料。
+    // 刪除與寫入放在同一個 batch（D1 交易），寫入失敗時不會遺失原有快照。
+    const stmts: D1PreparedStatement[] = [
+      env.DB.prepare("DELETE FROM screener_snapshots WHERE snapshot_date = ? AND market = ? AND score_version = ?").bind(body.snapshot_date, body.market, SCORE_VERSION),
+    ];
     for (const s of body.stocks) {
       stmts.push(env.DB.prepare(
-        "INSERT INTO screener_snapshots (snapshot_date, market, stock_code, stock_name, industry, score, total_change, latest_ratio, latest_change, close_price, change_pct) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
-      ).bind(body.snapshot_date, body.market, s.stock_code, s.stock_name || "", s.industry || "", s.score, s.total_change, s.latest_ratio, s.latest_change, s.close_price || null, s.change_pct || null));
+        "INSERT INTO screener_snapshots (snapshot_date, market, stock_code, stock_name, industry, score, total_change, latest_ratio, latest_change, close_price, change_pct, score_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+      ).bind(body.snapshot_date, body.market, s.stock_code, s.stock_name || "", s.industry || "", s.score, s.total_change, s.latest_ratio, s.latest_change, s.close_price ?? null, s.change_pct ?? null, SCORE_VERSION));
     }
     const results = await env.DB.batch(stmts);
-    const inserted = results.filter(r => r.success).length;
-    return jsonResponse({ success: true, message: `儲存 ${inserted} 筆起漲潛力標的`, snapshot_date: body.snapshot_date, market: body.market, inserted });
+    const inserted = results.slice(1).filter(r => r.success).length;
+    return jsonResponse({ success: true, message: `儲存 ${inserted} 筆起漲潛力標的`, snapshot_date: body.snapshot_date, market: body.market, score_version: SCORE_VERSION, inserted });
   } catch (err) {
     console.error("handleScreenerSnapshot error:", err);
     return errorResponse("Failed to save snapshot: " + String(err), 500);
@@ -682,6 +692,7 @@ async function handleScreenerHistory(request: Request, env: Env): Promise<Respon
   const limit = Math.min(parseInt(url.searchParams.get("limit") || "100"), 500);
   const date = url.searchParams.get("date") || "";
   const stockCode = url.searchParams.get("stock_code") || "";
+  const scoreVersion = parseInt(url.searchParams.get("score_version") || "");
   try {
     let sql = "SELECT * FROM screener_snapshots";
     const params: (string | number)[] = [];
@@ -689,12 +700,13 @@ async function handleScreenerHistory(request: Request, env: Env): Promise<Respon
     if (market !== "all") { conditions.push("market = ?"); params.push(market); }
     if (date) { conditions.push("snapshot_date = ?"); params.push(date); }
     if (stockCode) { conditions.push("stock_code = ?"); params.push(stockCode); }
+    if (scoreVersion) { conditions.push("score_version = ?"); params.push(scoreVersion); }
     if (conditions.length) sql += " WHERE " + conditions.join(" AND ");
-    sql += " ORDER BY snapshot_date DESC, score DESC LIMIT ?";
+    sql += " ORDER BY snapshot_date DESC, score_version DESC, score DESC LIMIT ?";
     params.push(limit);
     const result = await env.DB.prepare(sql).bind(...params).all();
     // Get distinct dates for summary
-    const datesSql = "SELECT DISTINCT snapshot_date, market, COUNT(*) as count FROM screener_snapshots GROUP BY snapshot_date, market ORDER BY snapshot_date DESC LIMIT 20";
+    const datesSql = "SELECT snapshot_date, market, score_version, COUNT(*) as count FROM screener_snapshots GROUP BY snapshot_date, market, score_version ORDER BY snapshot_date DESC, score_version DESC LIMIT 20";
     const datesResult = await env.DB.prepare(datesSql).all();
     return jsonResponse({
       meta: { market, count: (result.results || []).length },
@@ -1443,10 +1455,10 @@ const SATURDAY_PREWARM_CRON = "30 9 * * 6"; // 台灣時間週六 17:30（TDCC �
 // ─── Cache Prewarm ───────────────────────────────────────────────────────────
 // 依前端實際使用的參數組合預先計算並寫入 KV，讓使用者不會碰到冷啟動。
 const PREWARM_QUERIES: string[] = [
-  "/api/big-holder-changes?market={m}&limit=5000&sort=total_change&weeks=12&include_price=1", // 起漲潛力
+  "/api/big-holder-changes?market={m}&limit=5000&sort=total_change&weeks=12&include_price=1", // 起漲潛力 / 持股背離
   "/api/big-holder-changes?market={m}&limit=5000&sort=latest_change&weeks=6&include_price=1", // 本週異動
   "/api/big-holder-changes?market={m}&limit=50&sort=total_change&weeks=12&include_price=1",   // 12週熱力圖
-  "/api/big-holder-changes?market={m}&limit=5000&sort=total_change&weeks=6&include_price=1",  // 持股背離 / SkillDashboard
+  "/api/big-holder-changes?market={m}&limit=5000&sort=total_change&weeks=6&include_price=1",  // SkillDashboard
   "/api/big-holder-changes?market={m}&limit=5000&sort=total_change&weeks=6",                  // MarketTabs
 ];
 
@@ -1514,8 +1526,8 @@ export default {
       "POST /api/admin/concepts {stock_code, concepts:[]} (覆寫該股票的概念標籤)",
       "GET /api/admin/concepts (列出全部概念股標籤)",
           "POST /api/upload-csv (multipart/form-data: file, date?)",
-          "POST /api/screener-snapshot {snapshot_date, market, stocks:[]}",
-          "GET /api/screener-history?market=all&date=&stock_code=&limit=100",
+          "POST /api/screener-snapshot {snapshot_date, market, score_version:2, stocks:[]}",
+          "GET /api/screener-history?market=all&date=&stock_code=&score_version=&limit=100",
                     "POST /api/admin/fetch-finmind-distribution?date=YYYY-MM-DD (重抓單日全市場股權分散表，需 FINMIND_TOKEN)",
         ],
       });

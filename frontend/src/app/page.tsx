@@ -4,6 +4,7 @@ import { useState } from 'react'
 import useSWR from 'swr'
 import { SkillDashboard } from '@/components/SkillDashboard'
 import { SearchBar } from '@/components/SearchBar'
+import { HolderNote } from '@/components/HolderNote'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://msh-api.tw-mywu.workers.dev'
 const fetcher = (url: string) => fetch(url).then(r => r.json())
@@ -84,6 +85,8 @@ export default function HomePage() {
         </div>
         <SearchBar value={searchQuery} onChange={setSearchQuery} placeholder="搜尋股票代號或名稱..." />
       </div>
+
+      <HolderNote />
 
       <div className="card p-0">
         <div className="flex flex-wrap items-stretch border-b border-surface-border">
