@@ -136,6 +136,17 @@ export const TPEX_SOURCES: PriceSource[] = [
   { name: "tpex-daily-close", url: "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes", parse: parseTpexOpenApi },
 ];
 
+/** 由 GitHub Actions 轉交的櫃買資料（櫃買中心會拒絕 Worker 連線），解析與檢查規則與直接抓取相同。 */
+export async function loadRelayedTpex(body: string, today: string): Promise<MarketResult> {
+  return loadMarketPrices([{ name: "tpex-relay", url: "", parse: parseTpexOpenApi }], MIN_ROWS.tpex, today, async () => body);
+}
+
+/** 轉交請求的金鑰，須與 .github/workflows/refresh-prices.yml 的算法一致。 */
+export async function relayKey(secret: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`msh-price-relay:${secret}`));
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
 /** 正常上市約 1,300 檔以上、上櫃約 1,000 檔；過少視為來源異常，避免用殘缺資料覆蓋。 */
 export const MIN_ROWS = { twse: 800, tpex: 500 } as const;
 

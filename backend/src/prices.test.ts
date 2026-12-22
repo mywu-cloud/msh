@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
-  DELETE_UNQUOTED_SQL, LATEST_PRICES_SQL, loadMarketPrices, parseTpexOpenApi, parseTradeDate, parseTwseCsv,
-  parseTwseMiIndex, parseTwseOpenApi, retentionCutoff, UPSERT_PRICES_SQL,
+  DELETE_UNQUOTED_SQL, LATEST_PRICES_SQL, loadMarketPrices, loadRelayedTpex, parseTpexOpenApi, parseTradeDate, parseTwseCsv,
+  parseTwseMiIndex, parseTwseOpenApi, relayKey, retentionCutoff, UPSERT_PRICES_SQL,
 } from "./prices";
 
 // 樣本取自 2026-12-22 各來源的實際回應
@@ -74,3 +75,14 @@ test("SQL：無異動不重寫、舊錯價被更正、殘留列清除、每檔�
 });
 
 test("保留期限", () => assert.equal(retentionCutoff("20270105"), "20261215"));
+
+test("轉交的櫃買資料：同樣檢查日期與檔數", async () => {
+  const rows = (date: string, n: number) => JSON.stringify(Array.from({ length: n }, (_, i) => ({ Date: date, SecuritiesCompanyCode: String(1000 + i), Close: "10", Change: "1" })));
+  const ok = await loadRelayedTpex(rows("1151222", 600), "20261222");
+  assert.deepEqual([ok.date, ok.source, ok.prices.size], ["20261222", "tpex-relay", 600]);
+  for (const bad of [rows("1151222", 10), rows("1151223", 600), "<html>"]) assert.equal((await loadRelayedTpex(bad, "20261222")).date, null);
+});
+
+test("轉交金鑰與 workflow 的 sha256sum 算法一致", async () => {
+  assert.equal(await relayKey("abc"), createHash("sha256").update("msh-price-relay:abc").digest("hex"));
+});

@@ -1,26 +1,53 @@
 name: Refresh Stock Prices (Manual)
 
-# Manually trigger a stock price refresh. Use this if TWSE data
-# was delayed and the automatic evening Cron Trigger skipped saving
-# (see backend/wrangler.toml [triggers] for the daily 19:00 / 06:30
-# Taiwan-time schedule already configured on the Worker).
-# The job fails when either market (上市 / 上櫃) could not be fetched.
+# 更新上市 / 上櫃收盤價。
+# 櫃買中心會拒絕 Cloudflare Worker 的連線（逾時或 HTTP 525），所以上櫃資料由這裡抓取，
+# 再交給 Worker 驗證日期與檔數後存檔；上市由 Worker 直接向證交所抓取。
+# 任一市場失敗時，這個工作會顯示失敗。
 on:
   workflow_dispatch: {}
+  schedule:
+    - cron: '30 11 * * 1-5'  # 週一～五 台灣 19:30（GitHub 的 1 = 週一）
 
 jobs:
   refresh:
     runs-on: ubuntu-latest
     steps:
-      - name: Call /api/refresh-prices
+      - name: Fetch TPEX quotes
         run: |
-          response=$(curl -s -w "\n%{http_code}" -X POST https://msh-api.tw-mywu.workers.dev/api/refresh-prices)
+          for path in tpex_mainboard_quotes tpex_mainboard_daily_close_quotes; do
+            for attempt in 1 2 3; do
+              if curl -sS --fail --max-time 60 -A "Mozilla/5.0 (compatible; MSH/3.0)" \
+                   -o tpex.json "https://www.tpex.org.tw/openapi/v1/$path" \
+                 && jq -e 'type == "array" and length >= 500' tpex.json > /dev/null; then
+                echo "TPEX: $path, $(jq length tpex.json) rows, date $(jq -r '.[0].Date' tpex.json)"
+                exit 0
+              fi
+              echo "TPEX $path attempt $attempt failed"
+              sleep 10
+            done
+          done
+          rm -f tpex.json
+          echo "::warning::GitHub 端無法取得櫃買資料，改由 Worker 嘗試"
+
+      - name: Call /api/refresh-prices
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: |
+          args=(-X POST)
+          if [ -s tpex.json ] && [ -n "$FINMIND_TOKEN" ]; then
+            # 用既有的共用密鑰衍生上傳金鑰，不傳送密鑰本身
+            key=$(printf 'msh-price-relay:%s' "$FINMIND_TOKEN" | sha256sum | cut -d' ' -f1)
+            args+=(-H "X-Relay-Key: $key" -H "Content-Type: application/json" --data-binary @tpex.json)
+            echo "Relaying TPEX quotes"
+          fi
+          response=$(curl -s --max-time 180 -w "\n%{http_code}" "${args[@]}" https://msh-api.tw-mywu.workers.dev/api/refresh-prices)
           http_code=$(echo "$response" | tail -n1)
           body=$(echo "$response" | sed '$d')
           echo "HTTP status: $http_code"
           echo "Response body: $body"
           if [ "$http_code" -ne 200 ]; then
-            echo "Refresh request failed"
+            echo "::error::Refresh request failed (HTTP $http_code)"
             exit 1
           fi
           # 上市或上櫃任一邊抓取失敗時讓工作顯示失敗，才會收到通知
@@ -28,3 +55,30 @@ jobs:
             echo "::error::$(echo "$body" | jq -r '.message // "Price refresh failed"')"
             exit 1
           fi
+
+      # 股價異動會清掉排行快取；依序重建，避免第一批使用者同時觸發大量查詢而讓 D1 過載。
+      # 查詢組合需與 backend/src/index.ts 的 PREWARM_QUERIES 一致；已有快取時會直接命中。
+      - name: Rebuild ranking caches
+        if: always()
+        run: |
+          failed=0
+          for market in twse tpex; do
+            for query in \
+              "limit=5000&sort=total_change&weeks=12&include_price=1" \
+              "limit=5000&sort=total_change&weeks=6&include_price=1" \
+              "limit=5000&sort=latest_change&weeks=6&include_price=1" \
+              "limit=50&sort=total_change&weeks=12&include_price=1"; do
+              ok=no
+              for attempt in 1 2 3; do
+                result=$(curl -s -o /dev/null -D headers.txt -w '%{http_code} %{time_total}s' --max-time 60 \
+                  "https://msh-api.tw-mywu.workers.dev/api/big-holder-changes?market=$market&$query") || true
+                cache=$(grep -i '^x-cache:' headers.txt | tr -d '\r' | cut -d' ' -f2)
+                echo "$market $query: $result ${cache:-}"
+                case "$result" in 200*) ok=yes; break;; esac
+                sleep 15
+              done
+              [ "$ok" = yes ] || failed=1
+              [ "${cache:-}" = HIT ] || sleep 8
+            done
+          done
+          [ "$failed" = 0 ] || echo "::warning::部分排行快取未能重建"
