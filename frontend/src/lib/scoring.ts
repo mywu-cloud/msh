@@ -3,7 +3,7 @@
 /**
  * 計分版本，隨快照存檔；需與後端 SCORE_VERSION 一致。
  *   1 = 舊制：大股東 >100 張、連增週數無上限
- *   2 = 新制：大股東 >400 張、連增最多計 3 週
+ *   2 = 新制：大股東 >400 張、只看近 6 週，持股比不加分
  * 不同版本的分數不可互相比較。
  */
 export const SCORE_VERSION = 2
@@ -15,8 +15,16 @@ export interface ScorableRow {
   latest_ratio: number | null
 }
 
-/** 連增週數最多計 3 週：連增更久不代表更有潛力，不再無上限加分。 */
-export const MAX_SCORED_STREAK_WEEKS = 3
+/** 計分只看最近 6 週；更早的變動不再加分。 */
+export const SCORE_WEEKS = 6
+/** 單週增幅達此值（百分點）才算「增持週」，濾掉微小變動。 */
+export const MIN_UP_WEEK_CHANGE = 0.05
+/** 單一週占 6 週增持量超過此比例，視為單週暴衝，累計分減半。 */
+export const MAX_SINGLE_WEEK_SHARE = 0.7
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100
+}
 
 /** 由最新一週往回算的連續增持週數；遇到 0、負值或無資料（null）即中斷。 */
 export function countStreak(row: Pick<ScorableRow, 'week_changes'>, weekDates: string[]): number {
@@ -29,19 +37,53 @@ export function countStreak(row: Pick<ScorableRow, 'week_changes'>, weekDates: s
   return streak
 }
 
-/** 連續增持得分：每週 5 分，最高 15 分。 */
-export function streakScore(streak: number): number {
-  return Math.min(streak, MAX_SCORED_STREAK_WEEKS) * 5
+/** 最近 6 週有資料的週變動；無資料（null）的週略過，不當成 0 以外的值。 */
+function recentChanges(row: Pick<ScorableRow, 'week_changes'>, weekDates: string[]): number[] {
+  return weekDates.slice(-SCORE_WEEKS).map(d => row.week_changes[d]).filter((v): v is number => v != null)
 }
 
-/** 滿分 80 分：累計 30 + 連增 15 + 最新一週 20 + 持股比 15。 */
+/** 最近 6 週累計變動（百分點）。 */
+export function recentTotal(row: Pick<ScorableRow, 'week_changes'>, weekDates: string[]): number {
+  return round2(recentChanges(row, weekDates).reduce((s, v) => s + v, 0))
+}
+
+export interface ScoreBreakdown {
+  /** 6 週累計分，已套用淨增比與單週占比調整（0～40） */
+  accumulation: number
+  /** 增持週數分（0～30） */
+  upWeeks: number
+  /** 最新一週分（0～10） */
+  latest: number
+}
+
+export function scoreBreakdown(row: ScorableRow, weekDates: string[]): ScoreBreakdown {
+  const changes = recentChanges(row, weekDates)
+  const net = recentTotal(row, weekDates)
+  const gross = changes.reduce((s, v) => s + Math.abs(v), 0)
+  const ups = changes.filter(v => v > 0)
+  const upTotal = ups.reduce((s, v) => s + v, 0)
+
+  let accumulation = 0
+  if (net > 0) {
+    accumulation = Math.min(net * 4, 40) * (net / gross) // 淨增比：來回進出會被打折
+    if (Math.max(...ups) / upTotal > MAX_SINGLE_WEEK_SHARE) accumulation /= 2
+  }
+  return {
+    accumulation,
+    upWeeks: changes.filter(v => v >= MIN_UP_WEEK_CHANGE).length * 5,
+    latest: Math.min(Math.max(row.latest_change ?? 0, 0) * 5, 10),
+  }
+}
+
+/** 滿分 80 分：6 週累計 40 + 增持週數 30 + 最新一週 10。持股比只作為入選門檻，不加分。 */
 export function scoreStock(row: ScorableRow, weekDates: string[]): number {
-  let score = 0
-  score += Math.min(row.total_change * 2, 30)
-  score += streakScore(countStreak(row, weekDates))
-  score += Math.min(Math.max(row.latest_change ?? 0, 0) * 3, 20)
-  score += Math.min((row.latest_ratio ?? 0) * 0.2, 15)
-  return Math.round(score * 10) / 10
+  const b = scoreBreakdown(row, weekDates)
+  return Math.round((b.accumulation + b.upWeeks + b.latest) * 10) / 10
+}
+
+/** 入選條件：6 週累計 > 0 且最新持股比 > 10%。 */
+export function isCandidate(row: ScorableRow, weekDates: string[]): boolean {
+  return recentTotal(row, weekDates) > 0 && (row.latest_ratio ?? 0) > 10
 }
 
 export type SignalTone = 'up' | 'down' | 'warn'

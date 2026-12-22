@@ -5,7 +5,7 @@ import useSWR from 'swr'
 import Link from 'next/link'
 import { TrendingUp, TrendingDown, AlertTriangle, Target, Flame, Users, Star, Download, Save, History, Zap } from 'lucide-react'
 import clsx from 'clsx'
-import { getSignals, isSustainedBuying, scoreStock, SCORE_VERSION } from '@/lib/scoring'
+import { getSignals, isCandidate, isSustainedBuying, recentTotal, scoreStock, SCORE_VERSION } from '@/lib/scoring'
 import type { SignalTone } from '@/lib/scoring'
 import { HolderNote } from '@/components/HolderNote'
 
@@ -51,7 +51,8 @@ interface BHResponse {
   data: BHRow[]
 }
 
-interface ScoredRow extends BHRow { score: number }
+// recent_change：最近 6 週累計，為計分與入選依據；total_change 仍是 12 週累計，供信號標籤使用
+interface ScoredRow extends BHRow { score: number; recent_change: number }
 
 interface TechnicalPoint {
   date: string
@@ -176,8 +177,9 @@ function ScoringExplanation({ useResonance, kThreshold, volumeMultiplier }: { us
   return (
     <div className="mx-4 mt-3 mb-1 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-2">
       <p className="font-semibold text-slate-700">評分邏輯說明</p>
-      <p>基礎籌碼分數：12週大股東持股比累計變動 × 2（最高30分）＋ 連續增持週數 × 5（最多計3週，最高15分；無資料的週視為中斷）＋ 最新一週變動 × 3（僅正值計分，最高20分）＋ 最新持股比 × 0.2（最高15分）。此分數僅反映大股東籌碼集中度變化，不含股價或技術面因素。</p>
-      <p>入選條件：12週累計變動 &gt; 0 且最新持股比 &gt; 10%。大股東＝持股超過 400 張（集保分級 12～15，不含差異數調整與合計）；滿分 80 分。</p>
+      <p>基礎籌碼分數（滿分 80，只看最近 6 週）：6 週大股東持股比累計變動 × 4（最高40分）× 淨增比 ＋ 增持週數 × 5（單週 ≥ 0.05 個百分點才計，不需連續，最高30分）＋ 最新一週變動 × 5（僅正值計分，最高10分）。</p>
+      <p>淨增比＝6 週淨變動 ÷ 各週變動絕對值總和，來回進出的股票會被打折；單一週占 6 週增持量超過 70% 時，累計分再減半。無資料的週不計分。此分數僅反映大股東籌碼集中度變化，不含股價或技術面因素。</p>
+      <p>入選條件：6 週累計變動 &gt; 0 且最新持股比 &gt; 10%（持股比只作為門檻，不加分）。大股東＝持股超過 400 張（集保分級 12～15，不含差異數調整與合計）。</p>
       <p>信號標籤：連增 ≥ 3 週且 12 週累計 &gt; 2 個百分點為「大股東持續買進」；最新一週 ≥ +1 個百分點為「單週大增，留意漲幅已反映」；連增 ≥ 8 週為「連增過久」；最新一週 &lt; −1 個百分點為「大股東減持警示」。</p>
       <p>篩選排除：無產業別、ETF、存託憑證、創新板股票、已下市、特別股（以證券代碼格式判斷，例如4位數字加英文字母）；創新板股票並以名稱結尾「-創」或「-KY創」輔助排除（因部分創新板個股產業別欄位未標示為「創新板股票」）。</p>
       {useResonance ? (
@@ -306,9 +308,9 @@ function ScreenerWithSave({ market }: { market: Market }) {
   }
 
   const baseScored: ScoredRow[] = filteredPool
-    .filter(r => r.total_change > 0 && (r.latest_ratio ?? 0) > 10)
-    .map(r => ({ ...r, score: scoreStock(r, weekDates) }))
-    .sort((a, b) => b.score - a.score)
+    .filter(r => isCandidate(r, weekDates))
+    .map(r => ({ ...r, score: scoreStock(r, weekDates), recent_change: recentTotal(r, weekDates) }))
+    .sort((a, b) => b.score - a.score || b.recent_change - a.recent_change)
 
   const CANDIDATE_POOL_SIZE = 60
   const candidatePool = baseScored.slice(0, CANDIDATE_POOL_SIZE)
@@ -346,7 +348,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
         : { bonus: 0, signals: [] as string[] }
       return { ...r, score: Math.round((r.score + bonus) * 10) / 10, techBonus: bonus, techSignals: signals }
     })
-    .sort((a, b) => b.score - a.score)
+    .sort((a, b) => b.score - a.score || b.recent_change - a.recent_change)
     .slice(0, 20)
 
   const scored: FinalRow[] = finalRows
@@ -354,11 +356,11 @@ function ScreenerWithSave({ market }: { market: Market }) {
   const handleDownload = () => {
     if (!scored.length) return
     const recentDates = weekDates.slice(-6)
-    const headers = ['排名', '股票代號', '股票名稱', '產業', ...recentDates.map(d => formatDate(d)), '累計增幅', '持有%', '評分', '技術加分', '技術信號', '收盤價', '漲跌%', '信號']
+    const headers = ['排名', '股票代號', '股票名稱', '產業', ...recentDates.map(d => formatDate(d)), '6週累計', '持有%', '評分', '技術加分', '技術信號', '收盤價', '漲跌%', '信號']
     const csvRows = scored.map((row, idx) => [
       idx + 1, row.stock_code, row.stock_name || '', row.industry || '',
       ...recentDates.map(d => row.week_changes[d] ?? ''),
-      row.total_change, row.latest_ratio, row.score, row.techBonus, row.techSignals.join('/'),
+      row.recent_change, row.latest_ratio, row.score, row.techBonus, row.techSignals.join('/'),
       (priceMap[row.stock_code] || row.price)?.close ?? '', (priceMap[row.stock_code] || row.price)?.change_pct ?? '',
       getSignals(row, weekDates).map(s => s.label).join('/')
     ])
@@ -376,7 +378,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
         score_version: SCORE_VERSION,
         stocks: scored.map(r => ({
           stock_code: r.stock_code, stock_name: r.stock_name, industry: r.industry,
-          score: r.score, total_change: r.total_change, latest_ratio: r.latest_ratio,
+          score: r.score, total_change: r.recent_change, latest_ratio: r.latest_ratio,
           latest_change: r.latest_change, close_price: (priceMap[r.stock_code] || r.price)?.close, change_pct: (priceMap[r.stock_code] || r.price)?.change_pct
         }))
       }
@@ -464,7 +466,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
               <th className="text-left px-3 py-2 text-slate-500 font-medium">股票</th>
               <th className="text-left px-3 py-2 text-slate-500 font-medium hidden md:table-cell whitespace-nowrap">產業</th>
               {displayDates.map(d => <th key={d} className="text-center px-2 py-2 text-slate-500 font-medium text-xs">{formatDate(d)}</th>)}
-              <th className="text-center px-2 py-2 text-slate-500 font-medium text-xs">累計</th>
+              <th className="text-center px-2 py-2 text-slate-500 font-medium text-xs whitespace-nowrap">6週累計</th>
               <th className="text-center px-2 py-2 text-slate-500 font-medium text-xs">持有%</th>
               <th className="text-center px-2 py-2 text-slate-500 font-medium text-xs">評分</th>
               <th className="text-center px-2 py-2 text-slate-500 font-medium text-xs hidden md:table-cell">{priceDate ? priceDate + ' 收盤' : '收盤'}</th>
@@ -488,7 +490,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
                   </td>
                   <td className="px-3 py-2 text-slate-500 text-xs hidden md:table-cell whitespace-nowrap">{row.industry || '—'}</td>
                   {displayDates.map(d => <ChangeCell key={d} value={row.week_changes[d]} />)}
-                  <td className="text-center px-2 py-2 text-xs font-bold text-red-600">+{row.total_change.toFixed(2)}</td>
+                  <td className="text-center px-2 py-2 text-xs font-bold text-red-600">+{row.recent_change.toFixed(2)}</td>
                   <td className="text-center px-2 py-2 text-xs text-slate-700">{formatRatio(row.latest_ratio)}</td>
                   <td className="text-center px-2 py-2">
                     <span className={clsx('inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-bold', row.score >= 50 ? 'bg-red-100 text-red-700' : row.score >= 30 ? 'bg-amber-100 text-amber-700' : 'bg-slate-100 text-slate-600')}>
@@ -756,8 +758,8 @@ interface SnapshotRow { id: number; score_version?: number; snapshot_date: strin
 // 沒有 score_version 的資料一律視為 v1
 const versionOf = (x: { score_version?: number }): number => x.score_version ?? 1
 const VERSION_DESC: Record<number, string> = {
-  1: 'v1 舊制：大股東＝超過 100 張，連增週數無上限',
-  2: 'v2 新制：大股東＝超過 400 張，連增最多計 3 週（滿分 80）',
+  1: 'v1 舊制：大股東＝超過 100 張，連增週數無上限，累計增幅為 12 週',
+  2: 'v2 新制：大股東＝超過 400 張，只看近 6 週，累計增幅為 6 週（滿分 80）',
 }
 
 function VersionBadge({ version }: { version: number }) {

@@ -641,7 +641,8 @@ async function handleSearch(request: Request, env: Env): Promise<Response> {
   } catch (err) { return errorResponse("Search failed", 500); }
 }
 
-// 目前寫入的計分版本：1 = 舊制（>100 張、連增無上限），2 = 新制（>400 張、連增最多計 3 週）。
+// 目前寫入的計分版本：1 = 舊制（>100 張、連增無上限），2 = 新制（>400 張、只看近 6 週）。
+// v2 的 total_change 存 6 週累計，v1 是 12 週累計。
 // 需與 frontend/src/lib/scoring.ts 的 SCORE_VERSION 一致。
 const SCORE_VERSION = 2;
 
