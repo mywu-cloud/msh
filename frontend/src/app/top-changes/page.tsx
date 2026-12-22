@@ -1,12 +1,14 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import useSWR from 'swr'
 import Link from 'next/link'
 import { TrendingUp, TrendingDown, AlertTriangle, Target, Flame, Users, Star, Download, Save, History, Zap } from 'lucide-react'
 import clsx from 'clsx'
 import { getSignals, isCandidate, isSustainedBuying, recentTotal, scoreStock, SCORE_VERSION } from '@/lib/scoring'
 import type { SignalTone } from '@/lib/scoring'
+import { HEATMAP_RECENT_WEEKS, heatClass, heatmapRows, heatText } from '@/lib/heatmap'
+import type { HeatmapSort } from '@/lib/heatmap'
 import { HolderNote } from '@/components/HolderNote'
 import { LoadError } from '@/components/LoadError'
 import { fetcher } from '@/lib/fetcher'
@@ -601,9 +603,22 @@ function WeeklyChangesPanel({ market }: { market: Market }) {
 }
 
 // ─── 12週籌碼熱力圖 Panel ─────────────────────────────────────────────────────
+const HEATMAP_SORTS: { id: HeatmapSort; label: string }[] = [
+  { id: 'recent', label: `近${HEATMAP_RECENT_WEEKS}週累計` },
+  { id: 'total', label: '12週累計' },
+  { id: 'score', label: '評分' },
+]
+const HEAT_LEGEND: [label: string, up: string, down: string][] = [
+  ['<0.5', 'heat-up-1', 'heat-down-1'],
+  ['0.5～1', 'heat-up-2', 'heat-down-2'],
+  ['1～2', 'heat-up-3', 'heat-down-3'],
+  ['≥2', 'heat-up-4', 'heat-down-4'],
+]
+
 function HeatmapPanel({ market }: { market: Market }) {
+  const [sort, setSort] = useState<HeatmapSort>('recent')
   const { data, error, isLoading, mutate } = useSWR<BHResponse>(
-    `${API_BASE}/api/big-holder-changes?market=${market}&limit=50&sort=total_change&weeks=12&include_price=1`,
+    `${API_BASE}/api/big-holder-changes?market=${market}&limit=5000&sort=total_change&weeks=12&include_price=1`,
     fetcher, { revalidateOnFocus: false }
   )
   const { data: pricesData } = useSWR<{ trade_date: string; data: PriceMap }>(
@@ -612,54 +627,77 @@ function HeatmapPanel({ market }: { market: Market }) {
     { revalidateOnFocus: false, refreshInterval: 3600000 }
   )
   const priceMap = pricesData?.data || {}
+  // 小螢幕放不下 12 週時，先捲到近 3 週（往左滑可看前 9 週）
+  const scrollRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const box = scrollRef.current
+    const first = box?.querySelector<HTMLElement>('th.heat-divider')
+    const stock = box?.querySelector<HTMLElement>('th.sticky')
+    if (box && first && stock && box.scrollWidth > box.clientWidth) box.scrollLeft = first.offsetLeft - stock.offsetWidth
+  }, [data])
   if (isLoading) return <div className="flex items-center justify-center py-8 text-slate-400 text-sm"><span className="animate-spin mr-2">⟳</span>計算熱力圖...</div>
   if (error && !data) return <LoadError onRetry={() => mutate()} />
-  let rows: BHRow[] = (data?.data || [])
-  rows = rows.filter(r => shouldInclude(r)).slice(0, 30)
+  const pool: BHRow[] = (data?.data || []).filter(r => shouldInclude(r))
+  const weekDates = data?.meta?.week_dates || (pool[0]?.week_dates || [])
+  const rows = heatmapRows(pool, weekDates, sort)
   const listDate = latestPriceDate(rows, priceMap)
   const priceDate = shortDate(listDate)
-  const weekDates = data?.meta?.week_dates || (rows[0]?.week_dates || [])
   if (rows.length === 0) return <div className="py-8 text-center text-slate-400 text-sm">暫無資料</div>
 
-  function cellColor(v: number | null | undefined): string {
-    if (v == null) return 'bg-slate-100'
-    if (v >= 2) return 'bg-red-600 text-white'
-    if (v >= 1) return 'bg-red-400 text-white'
-    if (v >= 0.5) return 'bg-red-200 text-red-900'
-    if (v > 0) return 'bg-red-50 text-red-700'
-    if (v === 0) return 'bg-slate-50 text-slate-400'
-    if (v >= -0.5) return 'bg-green-50 text-green-700'
-    if (v >= -1) return 'bg-green-200 text-green-900'
-    if (v >= -2) return 'bg-green-400 text-white'
-    return 'bg-green-600 text-white'
-  }
+  const recentStart = Math.max(weekDates.length - HEATMAP_RECENT_WEEKS, 0)
+  const divider = (i: number) => (i === recentStart && recentStart > 0 ? 'heat-divider' : '')
+  const totalClass = (v: number) => (v > 0 ? 'text-red-600' : v < 0 ? 'text-green-600' : 'text-slate-400')
+  const signed = (v: number) => (v > 0 ? '+' : '') + v.toFixed(2)
+  const recentLabel = `${HEATMAP_RECENT_WEEKS}週累計`
 
   const handleDownload = () => {
-    const headers = ['股票代號', '股票名稱', ...weekDates.map(d => formatDate(d)), '累計']
-    const csvRows = rows.map(r => [r.stock_code, r.stock_name, ...weekDates.map(d => r.week_changes[d] ?? ''), r.total_change])
-    downloadCSV(`12週熱力圖_${market}.csv`, headers, csvRows)
+    const headers = ['股票代號', '股票名稱', ...weekDates.map(d => formatDate(d)), recentLabel, '12週累計', '評分']
+    const csvRows = rows.map(r => [r.stock_code, r.stock_name, ...weekDates.map(d => r.week_changes[d] ?? ''), r.recent, r.total_change, r.score])
+    downloadCSV(`12週熱力圖_${market}_依${HEATMAP_SORTS.find(o => o.id === sort)!.label}.csv`, headers, csvRows)
   }
 
   return (
-    <div className="overflow-x-auto">
-      <div className="mb-2 flex items-center justify-between">
-        <div className="flex items-center gap-4 text-xs text-slate-500">
-          <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-red-600 inline-block"/>大幅增持</span>
-          <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-red-200 inline-block"/>小幅增持</span>
-          <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-slate-100 inline-block"/>持平</span>
-          <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-green-200 inline-block"/>小幅減持</span>
-          <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-green-600 inline-block"/>大幅減持</span>
+    <div>
+      <div className="mb-2 flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-1 text-xs text-slate-500">
+          <span className="mr-1">排序</span>
+          {HEATMAP_SORTS.map(o => (
+            <button key={o.id} onClick={() => setSort(o.id)} aria-pressed={sort === o.id}
+              className={clsx('px-2 py-1 rounded font-medium transition-colors', sort === o.id ? 'bg-primary-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200')}>
+              {o.label}
+            </button>
+          ))}
         </div>
         <button onClick={handleDownload} className="flex items-center gap-1 px-2 py-1 text-xs text-slate-500 hover:text-primary-600 hover:bg-slate-50 rounded">
           <Download className="w-3 h-3" />CSV下載
         </button>
       </div>
+      <div className="mb-3 flex items-center gap-x-3 gap-y-1 flex-wrap text-xs text-slate-500">
+        <span>單週變動（百分點）</span>
+        {HEAT_LEGEND.map(([label, up, down]) => (
+          <span key={label} className="flex items-center gap-1">
+            <span className={`w-3 h-3 rounded inline-block ${up}`} /><span className={`w-3 h-3 rounded inline-block ${down}`} />{label}
+          </span>
+        ))}
+        <span>紅增、綠減；· 持平，— 無資料</span>
+      </div>
+      <div ref={scrollRef} className="relative overflow-x-auto">
       <table className="w-full text-xs border-collapse">
         <thead>
+          {recentStart > 0 && (
+            <tr className="text-slate-500">
+              <th className="sticky left-0 bg-white" />
+              <th colSpan={recentStart} className="text-center px-1 pt-1 font-medium">前 {recentStart} 週</th>
+              <th colSpan={HEATMAP_RECENT_WEEKS} className="text-center px-1 pt-1 font-semibold text-primary-600 heat-divider">近 {HEATMAP_RECENT_WEEKS} 週</th>
+              <th colSpan={5} />
+            </tr>
+          )}
           <tr>
             <th className="text-left px-2 py-1.5 text-slate-500 font-medium sticky left-0 bg-white min-w-[100px]">股票</th>
-            {weekDates.map(d => <th key={d} className="text-center px-1 py-1.5 text-slate-400 font-medium min-w-[42px]">{formatDate(d)}</th>)}
-            <th className="text-center px-2 py-1.5 text-slate-500 font-medium">累計</th>
+            {weekDates.map((d, i) => <th key={d} className={clsx('text-center px-1 py-1.5 text-slate-400 font-medium min-w-[42px]', divider(i))}>{formatDate(d)}</th>)}
+            <th className={clsx('text-center px-2 py-1.5 font-medium whitespace-nowrap', sort === 'recent' ? 'text-primary-600' : 'text-slate-500')}>{recentLabel}</th>
+            <th className={clsx('text-center px-2 py-1.5 font-medium whitespace-nowrap', sort === 'total' ? 'text-primary-600' : 'text-slate-500')}>12週累計</th>
+            <th className={clsx('text-center px-2 py-1.5 font-medium whitespace-nowrap', sort === 'score' ? 'text-primary-600' : 'text-slate-500')}>評分</th>
             <th className="text-center px-2 py-1.5 text-slate-500 font-medium">{priceDate ? priceDate + ' 收盤' : '收盤'}</th>
             <th className="text-center px-2 py-1.5 text-slate-500 font-medium">漲跌%</th>
           </tr>
@@ -675,15 +713,13 @@ function HeatmapPanel({ market }: { market: Market }) {
                   {row.stock_name && <span className="ml-1 text-slate-400">{row.stock_name}</span>}
                 </Link>
               </td>
-              {weekDates.map(d => {
+              {weekDates.map((d, i) => {
                 const v = row.week_changes[d]
-                return <td key={d} className={`text-center px-1 py-1 ${cellColor(v)}`} title={`${d}: ${v != null ? (v > 0 ? '+' : '') + v.toFixed(2) + '%' : '—'}`}>
-                  {v != null && v !== 0 ? (v > 0 ? '+' : '') + v.toFixed(1) : '·'}
-                </td>
+                return <td key={d} className={clsx('text-center px-1 py-1', heatClass(v), divider(i))} title={`${formatDate(d)}：${v != null ? signed(v) + ' 個百分點' : '無資料'}`}>{heatText(v)}</td>
               })}
-              <td className={`text-center px-2 py-1 font-bold ${row.total_change > 0 ? 'text-red-600' : 'text-green-600'}`}>
-                {row.total_change > 0 ? '+' : ''}{row.total_change.toFixed(2)}
-              </td>
+              <td className={clsx('text-center px-2 py-1 font-bold', totalClass(row.recent))}>{signed(row.recent)}</td>
+              <td className={clsx('text-center px-2 py-1', totalClass(row.total_change))}>{signed(row.total_change)}</td>
+              <td className="text-center px-2 py-1 text-slate-700">{row.score}</td>
               <td className="text-center px-2 py-1 text-slate-700">{price?.close ? price.close.toFixed(2) : '—'}<StaleMark price={price} listDate={listDate} /></td>
               <td className={`text-center px-2 py-1 ${price && price.change_pct > 0 ? 'text-red-600' : price && price.change_pct < 0 ? 'text-green-600' : 'text-slate-400'}`}>
                 {price?.change_pct != null ? (price.change_pct > 0 ? '+' : '') + price.change_pct.toFixed(2) + '%' : '—'}
@@ -693,6 +729,7 @@ function HeatmapPanel({ market }: { market: Market }) {
           })}
         </tbody>
       </table>
+      </div>
     </div>
   )
 }
@@ -883,7 +920,7 @@ type Panel = 'screener' | 'weekly' | 'heatmap' | 'divergence' | 'history'
 const PANELS: { id: Panel; label: string; icon: React.ElementType; desc: string }[] = [
   { id: 'screener', label: '起漲潛力', icon: Target, desc: '上市/上櫃各Top 20評分標的' },
   { id: 'weekly', label: '本週異動', icon: TrendingUp, desc: '本週主力大幅買賣標的' },
-  { id: 'heatmap', label: '12週熱力圖', icon: Flame, desc: '籌碼變化視覺化熱力圖' },
+  { id: 'heatmap', label: '12週熱力圖', icon: Flame, desc: '逐週增減一覽，依近3週排序' },
   { id: 'divergence', label: '持股背離', icon: Users, desc: '大股東買賣強度警示' },
   { id: 'history', label: '回測追蹤', icon: History, desc: '起漲潛力歷史快照回測' },
 ]

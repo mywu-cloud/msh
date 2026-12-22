@@ -66,8 +66,7 @@ jobs:
             for query in \
               "limit=5000&sort=total_change&weeks=12&include_price=1" \
               "limit=5000&sort=total_change&weeks=6&include_price=1" \
-              "limit=5000&sort=latest_change&weeks=6&include_price=1" \
-              "limit=50&sort=total_change&weeks=12&include_price=1"; do
+              "limit=5000&sort=latest_change&weeks=6&include_price=1"; do
               ok=no
               for attempt in 1 2 3; do
                 result=$(curl -s -o /dev/null -D headers.txt -w '%{http_code} %{time_total}s' --max-time 60 \
