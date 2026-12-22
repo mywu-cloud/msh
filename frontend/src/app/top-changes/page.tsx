@@ -5,6 +5,7 @@ import useSWR from 'swr'
 import Link from 'next/link'
 import { TrendingUp, TrendingDown, AlertTriangle, Target, Flame, Users, Star, Download, Save, History, Zap } from 'lucide-react'
 import clsx from 'clsx'
+import { scoreStock } from '@/lib/scoring'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://msh-api.tw-mywu.workers.dev'
 const fetcher = (url: string) => fetch(url).then(r => r.json())
@@ -115,20 +116,6 @@ function downloadCSV(filename: string, headers: string[], rows: (string | number
   URL.revokeObjectURL(url)
 }
 
-function scoreStock(row: BHRow, weekDates: string[]): number {
-  let score = 0
-  const changes = weekDates.map(d => row.week_changes[d] ?? 0)
-  score += Math.min(row.total_change * 2, 30)
-  let streak = 0
-  for (let i = changes.length - 1; i >= 0; i--) {
-    if ((changes[i] ?? 0) > 0) streak++; else break
-  }
-  score += streak * 5
-  score += Math.min(Math.max(row.latest_change ?? 0, 0) * 3, 20)
-  score += Math.min((row.latest_ratio ?? 0) * 0.2, 15)
-  return Math.round(score * 10) / 10
-}
-
 // 技術指標共振加分：KD 黃金交叉（K值低於門檻）、MACD 柱狀圖翻正、成交量較5日均量放大達門檻倍數
 // 三項各 +10 分，最高 +30 分；僅套用於籌碼分數排序後的候選股，抓不到資料則以 0 分計
 function calcTechnicalBonus(series: TechnicalPoint[] | undefined, params: TechnicalBonusParams): TechnicalBonusResult {
@@ -188,7 +175,7 @@ function ScoringExplanation({ useResonance, kThreshold, volumeMultiplier }: { us
   return (
     <div className="mx-4 mt-3 mb-1 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-2">
       <p className="font-semibold text-slate-700">評分邏輯說明</p>
-      <p>基礎籌碼分數：12週大股東持股比累計變動 × 2（最高30分）＋ 連續增持週數 × 5（無上限）＋ 最新一週變動 × 3（僅正值計分，最高20分）＋ 最新持股比 × 0.2（最高15分）。此分數僅反映大股東籌碼集中度變化，不含股價或技術面因素。</p>
+      <p>基礎籌碼分數：12週大股東持股比累計變動 × 2（最高30分）＋ 連續增持週數 × 5（最多計3週，最高15分；無資料的週視為中斷）＋ 最新一週變動 × 3（僅正值計分，最高20分）＋ 最新持股比 × 0.2（最高15分）。此分數僅反映大股東籌碼集中度變化，不含股價或技術面因素。</p>
       <p>篩選排除：無產業別、ETF、存託憑證、創新板股票、已下市、特別股（以證券代碼格式判斷，例如4位數字加英文字母）；創新板股票並以名稱結尾「-創」或「-KY創」輔助排除（因部分創新板個股產業別欄位未標示為「創新板股票」）。</p>
       {useResonance ? (
         <p>技術指標共振加分（僅套用於籌碼分數前60名候選股，目前門檻：K值≤{kThreshold}、當日量能≥5日均量的{volumeMultiplier}倍）：KD黃金交叉且K值處於低檔（≤門檻）+10分；MACD柱狀圖由負轉正 +10分；成交量放大達門檻倍數以上 +10分，三項最高共+30分。若無法取得該股技術資料，此項加分以0分計。</p>
