@@ -89,9 +89,9 @@ export function isCandidate(row: ScorableRow, weekDates: string[]): boolean {
 export type SignalTone = 'up' | 'down' | 'warn'
 export interface Signal { label: string; tone: SignalTone }
 
-/** 「大股東持續買進」：連增 >= 3 週且 12 週累計 > 2 個百分點（row 需為 12 週資料）。 */
+/** 「大股東持續買進」：連增 >= 3 週且近 6 週累計 > 2 個百分點。期間與計分一致，避免舊的單次跳升被當成持續買進。 */
 export function isSustainedBuying(row: ScorableRow, weekDates: string[]): boolean {
-  return countStreak(row, weekDates) >= 3 && row.total_change > 2
+  return countStreak(row, weekDates) >= 3 && recentTotal(row, weekDates) > 2
 }
 
 export function getSignals(row: ScorableRow, weekDates: string[]): Signal[] {
