@@ -24,9 +24,10 @@
 | 市場 | 依序嘗試 |
 |------|---------|
 | 上市 | 證交所網站 STOCK_DAY_ALL（CSV，收盤後當天更新）→ 證交所網站 MI_INDEX → 證交所 OpenAPI（隔日清晨才更新） |
-| 上櫃 | 櫃買 OpenAPI `tpex_mainboard_quotes` → `tpex_mainboard_daily_close_quotes` |
+| 上櫃 | GitHub Actions 抓取櫃買 OpenAPI 後轉交 Worker → Worker 直接抓取（目前會被櫃買中心拒絕） |
 
 - 排程（台灣時間）：週一～五 19:00、週二～六 06:30（補抓前一交易日）。Cloudflare 的星期數字 1 是週日，設定時一律用英文縮寫。
+- 櫃買中心會拒絕 Cloudflare Worker 的連線，所以上櫃股價由「Refresh Stock Prices」工作抓取（週一～五 19:30，也可手動執行）。轉交時以 GitHub Secrets 的 `FINMIND_TOKEN` 衍生金鑰驗證，需與 Worker 的設定相同。
 - 回傳 HTML、檔數過少或日期異常的來源會略過並記錄原因；任一市場失敗時，GitHub Actions 的「Refresh Stock Prices」會顯示失敗。
 - `/api/prices` 回傳每檔最近一次有成交的價格與 `trade_date`；頁面上日期較舊的價格會標示日期。
 

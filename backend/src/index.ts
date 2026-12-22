@@ -7,7 +7,7 @@
 import { bigHolderColumns, bigHolderRatio, megaHolderRatio, ratioChange, round2, summarizeWeek, TOTAL_BRACKET } from "./holder-groups";
 import type { BigHolderSqlRow, BracketLike } from "./holder-groups";
 import {
-  DELETE_UNQUOTED_SQL, LATEST_PRICES_SQL, loadMarketPrices, MIN_ROWS, retentionCutoff,
+  DELETE_UNQUOTED_SQL, LATEST_PRICES_SQL, loadMarketPrices, loadRelayedTpex, MIN_ROWS, relayKey, retentionCutoff,
   TPEX_SOURCES, TWSE_SOURCES, UPSERT_PRICES_SQL,
 } from "./prices";
 import type { MarketResult, PriceInfo } from "./prices";
@@ -1108,13 +1108,22 @@ function todayInTaipei(): string {
   return new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10).replace(/-/g, "");
 }
 
+async function loadTpex(relayed: string, today: string): Promise<MarketResult> {
+  if (!relayed) return loadMarketPrices(TPEX_SOURCES, MIN_ROWS.tpex, today);
+  const viaRelay = await loadRelayedTpex(relayed, today);
+  if (viaRelay.date) return viaRelay;
+  const direct = await loadMarketPrices(TPEX_SOURCES, MIN_ROWS.tpex, today);
+  return { ...direct, errors: [...viaRelay.errors, ...direct.errors] };
+}
+
 // 抓取上市與上櫃收盤價並存入 stock_prices。兩個市場各自用來源資料的日期存檔，
 // 一邊失敗不影響另一邊，也不會刪掉失敗那邊的既有價格。
-async function handleFetchAndSavePrices(env: Env): Promise<PriceSaveReport> {
+// relayedTpex：由 GitHub Actions 轉交的櫃買原始資料；無效時才改由 Worker 直接抓取。
+async function handleFetchAndSavePrices(env: Env, relayedTpex = ""): Promise<PriceSaveReport> {
   const today = todayInTaipei();
   const [twse, tpex] = await Promise.all([
     loadMarketPrices(TWSE_SOURCES, MIN_ROWS.twse, today),
-    loadMarketPrices(TPEX_SOURCES, MIN_ROWS.tpex, today),
+    loadTpex(relayedTpex, today),
   ]);
   const report = (r: MarketResult): MarketSaveReport => ({ ok: false, trade_date: r.date, source: r.source, count: r.prices.size, changed: 0, errors: [...r.errors] });
   const markets = { twse: report(twse), tpex: report(tpex) };
@@ -1251,10 +1260,16 @@ async function handleFetchFinMindDistribution(request: Request, env: Env): Promi
 }
 
 // ─── handleRefreshPrices (POST) ──────────────────────────────────────────────
-// Manual trigger for price refresh
+// Manual trigger for price refresh.
+// Body（選填）：櫃買 tpex_mainboard_quotes 的原始 JSON，需附 X-Relay-Key。
 async function handleRefreshPrices(request: Request, env: Env): Promise<Response> {
   if (request.method !== 'POST') return errorResponse('Method Not Allowed', 405);
-  const result = await handleFetchAndSavePrices(env);
+  const relayed = await request.text();
+  if (relayed) {
+    const key = request.headers.get('X-Relay-Key') || '';
+    if (!env.FINMIND_TOKEN || key !== await relayKey(env.FINMIND_TOKEN)) return errorResponse('Invalid relay key', 401);
+  }
+  const result = await handleFetchAndSavePrices(env, relayed);
   return jsonResponse(result);
 }
 
