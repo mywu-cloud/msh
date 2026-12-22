@@ -8,6 +8,9 @@ import clsx from 'clsx'
 import { getSignals, isCandidate, isSustainedBuying, recentTotal, scoreStock, SCORE_VERSION } from '@/lib/scoring'
 import type { SignalTone } from '@/lib/scoring'
 import { HolderNote } from '@/components/HolderNote'
+import { StaleMark } from '@/components/StaleMark'
+import { isStale, latestPriceDate, priceOf, shortDate } from '@/lib/price'
+import type { PriceInfo, PriceMap } from '@/lib/price'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://msh-api.tw-mywu.workers.dev'
 const fetcher = (url: string) => fetch(url).then(r => r.json())
@@ -42,7 +45,7 @@ interface BHRow {
   latest_change_1000?: number | null
   latest_ratio_1000?: number | null
   week_dates: string[]
-  price?: { close: number; change: number; change_pct: number } | null
+  price?: PriceInfo | null
     capital_reduction_suspected?: boolean
 }
 
@@ -192,15 +195,16 @@ function ScoringExplanation({ useResonance, kThreshold, volumeMultiplier }: { us
 }
 
 // ─── 籌碼變化 + 股價 共用表格（本週異動 / 持股背離 皆使用） ─────────────────────
-function HolderPriceTable({ rows, weekDates, priceMap, priceDate, emptyMessage, totalLabel = '累計' }: {
+function HolderPriceTable({ rows, weekDates, priceMap, listDate, emptyMessage, totalLabel = '累計' }: {
   rows: BHRow[]
   weekDates: string[]
-  priceMap: Record<string, { close: number; change: number; change_pct: number }>
-  priceDate: string
+  priceMap: PriceMap
+  listDate: string
   emptyMessage: string
   totalLabel?: string
 }) {
   const displayDates = weekDates.slice(-6)
+  const priceDate = shortDate(listDate)
   if (rows.length === 0) return <div className="text-sm text-slate-400 py-4 text-center">{emptyMessage}</div>
   return (
     <div className="overflow-x-auto">
@@ -220,7 +224,7 @@ function HolderPriceTable({ rows, weekDates, priceMap, priceDate, emptyMessage, 
         </thead>
         <tbody className="divide-y divide-slate-100">
           {rows.map((row, idx) => {
-            const rowPrice = priceMap[row.stock_code] || row.price || null
+            const rowPrice = priceOf(row, priceMap)
             return (
               <tr key={row.stock_code} className="hover:bg-slate-50 transition-colors">
                 <td className="px-3 py-2 text-slate-400 text-xs">{idx + 1}</td>
@@ -236,7 +240,7 @@ function HolderPriceTable({ rows, weekDates, priceMap, priceDate, emptyMessage, 
                   {row.total_change > 0 ? '+' : ''}{row.total_change.toFixed(2)}
                 </td>
                 <td className="text-center px-2 py-2 text-xs text-slate-700">{formatRatio(row.latest_ratio)}</td>
-                <td className="text-center px-2 py-2 text-xs hidden md:table-cell">{rowPrice?.close ? rowPrice.close.toFixed(2) : '—'}</td>
+                <td className="text-center px-2 py-2 text-xs hidden md:table-cell">{rowPrice?.close ? rowPrice.close.toFixed(2) : '—'}<StaleMark price={rowPrice} listDate={listDate} /></td>
                 <td className={clsx('text-center px-2 py-2 text-xs hidden md:table-cell', rowPrice && rowPrice.change > 0 ? 'text-red-600' : rowPrice && rowPrice.change < 0 ? 'text-green-600' : 'text-slate-400')}>
                   {rowPrice?.change != null ? (rowPrice.change > 0 ? '+' : '') + rowPrice.change.toFixed(2) : '—'}
                 </td>
@@ -260,13 +264,12 @@ function ScreenerWithSave({ market }: { market: Market }) {
     { revalidateOnFocus: false }
   )
 
-  const { data: pricesData } = useSWR<{ trade_date: string; data: Record<string, { close: number; change: number; change_pct: number }> }>(
+  const { data: pricesData } = useSWR<{ trade_date: string; data: PriceMap }>(
     `${API_BASE}/api/prices`,
     fetcher,
     { revalidateOnFocus: false, refreshInterval: 3600000 }
   )
   const priceMap = pricesData?.data || {}
-  const priceDate = pricesData?.trade_date ? (pricesData.trade_date.slice(4,6) + '/' + pricesData.trade_date.slice(6,8)) : ''
 
   const { data: industriesData } = useSWR<{ market: string; industries: string[] }>(
     `${API_BASE}/api/industries?market=${market}`,
@@ -288,6 +291,8 @@ function ScreenerWithSave({ market }: { market: Market }) {
   const [maxRatio, setMaxRatio] = useState(100)
 
   const rows: BHRow[] = data?.data || []
+  const listDate = latestPriceDate(rows, priceMap)
+  const priceDate = shortDate(listDate)
   const weekDates = data?.meta?.week_dates || (rows[0]?.week_dates || [])
 
   // 篩選池：先套用產業別 + 大股東持有% 範圍篩選，作為統計列與評分的共同基礎
@@ -303,8 +308,8 @@ function ScreenerWithSave({ market }: { market: Market }) {
   const avgRatio = filteredPool.length ? filteredPool.reduce((s, r) => s + (r.latest_ratio ?? 0), 0) / filteredPool.length : 0
   let todayUpCount = 0, todayDownCount = 0
   for (const r of filteredPool) {
-    const p = priceMap[r.stock_code] || r.price
-    if (p) { if (p.change_pct > 0) todayUpCount++; else if (p.change_pct < 0) todayDownCount++ }
+    const p = priceOf(r, priceMap)
+    if (p && !isStale(p, listDate)) { if (p.change_pct > 0) todayUpCount++; else if (p.change_pct < 0) todayDownCount++ }
   }
 
   const baseScored: ScoredRow[] = filteredPool
@@ -452,7 +457,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
         <span>連增≥3週 <b className="text-red-600">{streakUpCount}</b> 檔</span>
         <span>連減≥3週 <b className="text-green-600">{streakDownCount}</b> 檔</span>
         <span>平均持有% <b className="text-slate-700">{avgRatio.toFixed(1)}%</b></span>
-        <span>今日漲跌 <b className="text-red-600">{todayUpCount}</b>↑ / <b className="text-green-600">{todayDownCount}</b>↓</span>
+        <span>{priceDate || '今日'} 漲跌 <b className="text-red-600">{todayUpCount}</b>↑ / <b className="text-green-600">{todayDownCount}</b>↓</span>
       </div>
       {showExplain && <ScoringExplanation useResonance={useResonance} kThreshold={kThreshold} volumeMultiplier={volumeMultiplier} />}
       {scored.length === 0 ? (
@@ -477,7 +482,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
           </thead>
           <tbody className="divide-y divide-slate-100">
             {scored.map((row, idx) => {
-              const rowPrice = priceMap[row.stock_code] || row.price || null
+              const rowPrice = priceOf(row, priceMap)
               const signals = getSignals(row, weekDates)
               return (
                 <tr key={row.stock_code} className="hover:bg-slate-50 transition-colors">
@@ -502,7 +507,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
                       </span>
                     )}
                   </td>
-                  <td className="text-center px-2 py-2 text-xs hidden md:table-cell">{rowPrice?.close ? rowPrice.close.toFixed(2) : '—'}</td>
+                  <td className="text-center px-2 py-2 text-xs hidden md:table-cell">{rowPrice?.close ? rowPrice.close.toFixed(2) : '—'}<StaleMark price={rowPrice} listDate={listDate} /></td>
                   <td className={clsx('text-center px-2 py-2 text-xs hidden md:table-cell', rowPrice && rowPrice.change > 0 ? 'text-red-600' : rowPrice && rowPrice.change < 0 ? 'text-green-600' : 'text-slate-400')}>
                     {rowPrice?.change != null ? (rowPrice.change > 0 ? '+' : '') + rowPrice.change.toFixed(2) : '—'}
                   </td>
@@ -539,15 +544,16 @@ function WeeklyChangesPanel({ market }: { market: Market }) {
     `${API_BASE}/api/big-holder-changes?market=${market}&limit=5000&sort=latest_change&weeks=6&include_price=1`,
     fetcher, { revalidateOnFocus: false, refreshInterval: 60000 }
   )
-  const { data: pricesData } = useSWR<{ trade_date: string; data: Record<string, { close: number; change: number; change_pct: number }> }>(
+  const { data: pricesData } = useSWR<{ trade_date: string; data: PriceMap }>(
     `${API_BASE}/api/prices`,
     fetcher,
     { revalidateOnFocus: false, refreshInterval: 3600000 }
   )
   const priceMap = pricesData?.data || {}
-  const priceDate = pricesData?.trade_date ? (pricesData.trade_date.slice(4,6) + '/' + pricesData.trade_date.slice(6,8)) : ''
 
   const rows: BHRow[] = data?.data || []
+  const listDate = latestPriceDate(rows, priceMap)
+  const priceDate = shortDate(listDate)
   const weekDates = data?.meta?.week_dates || (rows[0]?.week_dates || [])
   const filtered = rows
     .filter(r => shouldInclude(r) && r.latest_change !== null)
@@ -585,7 +591,7 @@ function WeeklyChangesPanel({ market }: { market: Market }) {
       </div>
       {isLoading && <div className="flex items-center justify-center py-8 text-slate-400 text-sm"><span className="animate-spin mr-2">⟳</span>載入中...</div>}
       {!isLoading && (
-        <HolderPriceTable rows={filtered} weekDates={weekDates} priceMap={priceMap} priceDate={priceDate} emptyMessage="暫無資料" />
+        <HolderPriceTable rows={filtered} weekDates={weekDates} priceMap={priceMap} listDate={listDate} emptyMessage="暫無資料" />
       )}
     </div>
   )
@@ -597,15 +603,17 @@ function HeatmapPanel({ market }: { market: Market }) {
     `${API_BASE}/api/big-holder-changes?market=${market}&limit=50&sort=total_change&weeks=12&include_price=1`,
     fetcher, { revalidateOnFocus: false }
   )
-  const { data: pricesData } = useSWR<{ trade_date: string; data: Record<string, { close: number; change: number; change_pct: number }> }>(
+  const { data: pricesData } = useSWR<{ trade_date: string; data: PriceMap }>(
     `${API_BASE}/api/prices`,
     fetcher,
     { revalidateOnFocus: false, refreshInterval: 3600000 }
   )
-  const priceDate = pricesData?.trade_date ? (pricesData.trade_date.slice(4,6) + '/' + pricesData.trade_date.slice(6,8)) : ''
+  const priceMap = pricesData?.data || {}
   if (isLoading) return <div className="flex items-center justify-center py-8 text-slate-400 text-sm"><span className="animate-spin mr-2">⟳</span>計算熱力圖...</div>
   let rows: BHRow[] = (data?.data || [])
   rows = rows.filter(r => shouldInclude(r)).slice(0, 30)
+  const listDate = latestPriceDate(rows, priceMap)
+  const priceDate = shortDate(listDate)
   const weekDates = data?.meta?.week_dates || (rows[0]?.week_dates || [])
   if (rows.length === 0) return <div className="py-8 text-center text-slate-400 text-sm">暫無資料</div>
 
@@ -653,7 +661,9 @@ function HeatmapPanel({ market }: { market: Market }) {
           </tr>
         </thead>
         <tbody>
-          {rows.map(row => (
+          {rows.map(row => {
+            const price = priceOf(row, priceMap)
+            return (
             <tr key={row.stock_code} className="border-t border-slate-100">
               <td className="px-2 py-1 sticky left-0 bg-white">
                 <Link href={`/stock/${row.stock_code}`} className="hover:text-primary-600">
@@ -670,12 +680,13 @@ function HeatmapPanel({ market }: { market: Market }) {
               <td className={`text-center px-2 py-1 font-bold ${row.total_change > 0 ? 'text-red-600' : 'text-green-600'}`}>
                 {row.total_change > 0 ? '+' : ''}{row.total_change.toFixed(2)}
               </td>
-              <td className="text-center px-2 py-1 text-slate-700">{row.price?.close ? row.price.close.toFixed(2) : '—'}</td>
-              <td className={`text-center px-2 py-1 ${row.price && row.price.change_pct > 0 ? 'text-red-600' : row.price && row.price.change_pct < 0 ? 'text-green-600' : 'text-slate-400'}`}>
-                {row.price?.change_pct != null ? (row.price.change_pct > 0 ? '+' : '') + row.price.change_pct.toFixed(2) + '%' : '—'}
+              <td className="text-center px-2 py-1 text-slate-700">{price?.close ? price.close.toFixed(2) : '—'}<StaleMark price={price} listDate={listDate} /></td>
+              <td className={`text-center px-2 py-1 ${price && price.change_pct > 0 ? 'text-red-600' : price && price.change_pct < 0 ? 'text-green-600' : 'text-slate-400'}`}>
+                {price?.change_pct != null ? (price.change_pct > 0 ? '+' : '') + price.change_pct.toFixed(2) + '%' : '—'}
               </td>
             </tr>
-          ))}
+            )
+          })}
         </tbody>
       </table>
     </div>
@@ -688,17 +699,18 @@ function DivergencePanel({ market }: { market: Market }) {
     `${API_BASE}/api/big-holder-changes?market=${market}&limit=5000&sort=total_change&weeks=12&include_price=1`,
     fetcher, { revalidateOnFocus: false }
   )
-  const { data: pricesData } = useSWR<{ trade_date: string; data: Record<string, { close: number; change: number; change_pct: number }> }>(
+  const { data: pricesData } = useSWR<{ trade_date: string; data: PriceMap }>(
     `${API_BASE}/api/prices`,
     fetcher,
     { revalidateOnFocus: false, refreshInterval: 3600000 }
   )
   const priceMap = pricesData?.data || {}
-  const priceDate = pricesData?.trade_date ? (pricesData.trade_date.slice(4,6) + '/' + pricesData.trade_date.slice(6,8)) : ''
 
   if (isLoading) return <div className="flex items-center justify-center py-8 text-slate-400 text-sm"><span className="animate-spin mr-2">⟳</span>分析中...</div>
   let rows: BHRow[] = data?.data || []
   rows = rows.filter(r => shouldInclude(r))
+  const listDate = latestPriceDate(rows, priceMap)
+  const priceDate = shortDate(listDate)
   const weekDates = data?.meta?.week_dates || []
   // 與「起漲潛力」的同名標籤使用同一條件（12 週資料）
   const strongBuy = rows.filter(r => isSustainedBuying(r, weekDates)).slice(0, 15)
@@ -734,7 +746,7 @@ function DivergencePanel({ market }: { market: Market }) {
             </button>
           )}
         </div>
-        <HolderPriceTable totalLabel="12週累計" rows={strongBuy} weekDates={weekDates} priceMap={priceMap} priceDate={priceDate} emptyMessage="暫無符合條件標的" />
+        <HolderPriceTable totalLabel="12週累計" rows={strongBuy} weekDates={weekDates} priceMap={priceMap} listDate={listDate} emptyMessage="暫無符合條件標的" />
       </div>
       <div className="border-t border-slate-200 pt-4">
         <div className="flex items-center justify-between mb-2">
@@ -745,7 +757,7 @@ function DivergencePanel({ market }: { market: Market }) {
             </button>
           )}
         </div>
-        <HolderPriceTable totalLabel="6週累計" rows={strongSell} weekDates={weekDates} priceMap={priceMap} priceDate={priceDate} emptyMessage="本週無大幅減持標的" />
+        <HolderPriceTable totalLabel="6週累計" rows={strongSell} weekDates={weekDates} priceMap={priceMap} listDate={listDate} emptyMessage="本週無大幅減持標的" />
       </div>
     </div>
   )

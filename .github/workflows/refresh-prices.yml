@@ -2,8 +2,9 @@ name: Refresh Stock Prices (Manual)
 
 # Manually trigger a stock price refresh. Use this if TWSE data
 # was delayed and the automatic evening Cron Trigger skipped saving
-# (see backend/wrangler.toml [triggers] for the daily 19:00 / 20:00
+# (see backend/wrangler.toml [triggers] for the daily 19:00 / 06:30
 # Taiwan-time schedule already configured on the Worker).
+# The job fails when either market (上市 / 上櫃) could not be fetched.
 on:
   workflow_dispatch: {}
 
@@ -20,5 +21,10 @@ jobs:
           echo "Response body: $body"
           if [ "$http_code" -ne 200 ]; then
             echo "Refresh request failed"
+            exit 1
+          fi
+          # 上市或上櫃任一邊抓取失敗時讓工作顯示失敗，才會收到通知
+          if [ "$(echo "$body" | jq -r '.success')" != "true" ]; then
+            echo "::error::$(echo "$body" | jq -r '.message // "Price refresh failed"')"
             exit 1
           fi

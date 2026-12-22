@@ -21,11 +21,13 @@ ENVIRONMENT = "production"
 command = "npm run build"
 
 # Cron Triggers（UTC）:
-#   平日 台灣 19:00 / 20:00：更新股價 + ISIN 代碼表，並預熱快取
+#   ※ Cloudflare 的星期數字是 1=週日～7=週六，與一般 cron 不同，一律用英文縮寫以免弄錯。
+#   週一～五 台灣 19:00：更新當日股價 + ISIN 代碼表，並預熱快取
+#   週二～六 台灣 06:30：補抓前一交易日股價（證交所 OpenAPI 隔日清晨才更新），並預熱快取
 #   週六 台灣 17:30：TDCC 週資料（16:00 爬蟲）上傳後預熱快取
-#   ※ "30 9 * * 6" 需與 src/index.ts 的 SATURDAY_PREWARM_CRON 一致
+#   ※ "30 9 * * sat" 需與 src/index.ts 的 SATURDAY_PREWARM_CRON 一致
 [triggers]
-crons = ["0 11 * * 1-5", "0 12 * * 1-5", "30 9 * * 6"]
+crons = ["0 11 * * mon-fri", "30 22 * * mon-fri", "30 9 * * sat"]
 
 # Secrets (set via: wrangler secret put FINMIND_TOKEN)
 # FINMIND_TOKEN - FinMind API token for price & industry data

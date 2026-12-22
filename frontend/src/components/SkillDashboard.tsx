@@ -3,16 +3,13 @@
 import { useState } from 'react'
 import useSWR from 'swr'
 import Link from 'next/link'
+import { StaleMark } from '@/components/StaleMark'
+import { latestPriceDate, priceOf, shortDate } from '@/lib/price'
+import type { PriceInfo, PriceMap } from '@/lib/price'
 import { TrendingUp, TrendingDown, ChevronUp, ChevronDown, ChevronsUpDown, Download } from 'lucide-react'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://msh-api.tw-mywu.workers.dev'
 const fetcher = (url: string) => fetch(url).then(r => r.json())
-
-interface PriceInfo {
-  close: number
-  change: number
-  change_pct: number
-}
 
 interface BigHolderRow {
   stock_code: string
@@ -91,7 +88,7 @@ function ChangeCell({ value }: { value: number | null | undefined }) {
   </td>
 }
 
-function PriceCell({ price }: { price?: PriceInfo | null }) {
+function PriceCell({ price, listDate }: { price?: PriceInfo | null; listDate: string }) {
   if (!price || !price.close) {
     const notice = "近期無成交價，可能是減資換股、暫停交易或資料來源限制所致，實際狀況請以公開資訊觀測站公告為準"
     return <><td className="text-center px-2 py-2 text-xs text-slate-600 whitespace-nowrap" style={{minWidth:'100px'}}><span title={notice} className="cursor-help border-b border-dotted border-slate-400">— <span className="text-amber-500">⚠</span></span></td><td className="text-center px-2 py-2 text-xs text-slate-600 whitespace-nowrap" style={{minWidth:'76px'}}>—</td><td className="text-center px-2 py-2 text-xs text-slate-600 whitespace-nowrap" style={{minWidth:'88px'}}>—</td></>
@@ -100,7 +97,7 @@ function PriceCell({ price }: { price?: PriceInfo | null }) {
   const isNeg = price.change < 0
   const cls = isPos ? 'text-red-600' : isNeg ? 'text-green-600' : 'text-slate-700'
   return <>
-    <td className={`text-center px-2 py-2 text-xs font-medium whitespace-nowrap ${cls}`} style={{minWidth:'100px'}}>{price.close.toFixed(2)}</td>
+    <td className={`text-center px-2 py-2 text-xs font-medium whitespace-nowrap ${cls}`} style={{minWidth:'100px'}}>{price.close.toFixed(2)}<StaleMark price={price} listDate={listDate} /></td>
     <td className={`text-center px-2 py-2 text-xs font-medium whitespace-nowrap ${cls}`} style={{minWidth:'76px'}}>{isPos ? '+' : ''}{price.change.toFixed(2)}</td>
     <td className={`text-center px-2 py-2 text-xs font-medium whitespace-nowrap ${cls}`} style={{minWidth:'88px'}}>{isPos ? '+' : ''}{price.change_pct.toFixed(2)}%</td>
   </>
@@ -125,7 +122,7 @@ function downloadCSV(filename: string, headers: string[], rows: (string | number
   URL.revokeObjectURL(url)
 }
 
-function StockTable({ rows, weekDates, startIndex, sortKey, sortDir, onSort, hasPrice, priceMap = {}, priceDate = '' }: {
+function StockTable({ rows, weekDates, startIndex, sortKey, sortDir, onSort, hasPrice, priceMap = {}, listDate = '' }: {
   rows: BigHolderRow[]
   weekDates: string[]
   startIndex: number
@@ -133,9 +130,10 @@ function StockTable({ rows, weekDates, startIndex, sortKey, sortDir, onSort, has
   sortDir: SortDir
   onSort: (col: SortKey) => void
   hasPrice: boolean
-  priceMap?: Record<string, { close: number; change: number; change_pct: number }>
-  priceDate?: string
+  priceMap?: PriceMap
+  listDate?: string
 }) {
+  const priceDate = shortDate(listDate)
   const thClass = (col: SortKey) =>
     `text-center px-2 py-2 text-slate-700 font-medium whitespace-nowrap cursor-pointer hover:text-primary-600 select-none ${sortKey === col ? 'text-primary-600' : ''}`
 
@@ -193,7 +191,7 @@ function StockTable({ rows, weekDates, startIndex, sortKey, sortDir, onSort, has
                   {row.total_change > 0 ? '+' : ''}{row.total_change.toFixed(2)}
                 </td>
                 <td className="text-center px-2 py-2 text-slate-700 text-xs font-medium">{row.latest_ratio == null ? '—' : row.latest_ratio.toFixed(2) + '%'}{row.capital_reduction_suspected && <span title="疑似減資或股權結構調整：集保股權分散表顯示總股數或總股東人數與前一週相比出現異常變化，本欄位數值暫不具參考性" className="ml-1 text-amber-500 cursor-help">※</span>}</td>
-                {hasPrice && <PriceCell price={priceMap[row.stock_code] || row.price} />}
+                {hasPrice && <PriceCell price={priceOf(row, priceMap)} listDate={listDate} />}
               </tr>
             )
           })}
@@ -213,13 +211,12 @@ export function SkillDashboard({ market, searchQuery, industry = '', concept = '
     { revalidateOnFocus: false }
   )
 
-  const { data: pricesData } = useSWR<{ trade_date: string; data: Record<string, { close: number; change: number; change_pct: number }> }>(
+  const { data: pricesData } = useSWR<{ trade_date: string; data: PriceMap }>(
     `${API_BASE}/api/prices`,
     fetcher,
     { revalidateOnFocus: false, refreshInterval: 3600000 }
   )
   const priceMap = pricesData?.data || {}
-  const priceDate = pricesData?.trade_date ? (pricesData.trade_date.slice(4,6) + '/' + pricesData.trade_date.slice(6,8)) : ''
 
   const { data: conceptsData } = useSWR<{ concepts: string[]; map: Record<string, string[]> }>(
     `${API_BASE}/api/concepts?market=${market}`,
@@ -252,6 +249,7 @@ export function SkillDashboard({ market, searchQuery, industry = '', concept = '
     ...r, is_etf: isEtf(r.stock_code, r.stock_name || '')
   }))
   const weekDates: string[] = data.meta?.week_dates || (rows[0]?.week_dates || [])
+  const listDate = latestPriceDate(rows, priceMap)
   const hasPrice = Object.keys(priceMap).length > 0 || rows.some(r => r.price && r.price.close)
 
   const filtered = rows.filter(r => {
@@ -276,9 +274,9 @@ export function SkillDashboard({ market, searchQuery, industry = '', concept = '
       else if (sortKey === 'industry') { av = a.industry || ''; bv = b.industry || '' }
       else if (sortKey === 'latest_change') { av = a.latest_change ?? -Infinity; bv = b.latest_change ?? -Infinity }
       else if (sortKey === 'latest_ratio') { av = a.latest_ratio ?? -Infinity; bv = b.latest_ratio ?? -Infinity }
-      else if (sortKey === 'price_close') { av = a.price?.close ?? 0; bv = b.price?.close ?? 0 }
-      else if (sortKey === 'price_change') { av = a.price?.change ?? 0; bv = b.price?.change ?? 0 }
-      else if (sortKey === 'price_change_pct') { av = a.price?.change_pct ?? 0; bv = b.price?.change_pct ?? 0 }
+      else if (sortKey === 'price_close') { av = priceOf(a, priceMap)?.close ?? 0; bv = priceOf(b, priceMap)?.close ?? 0 }
+      else if (sortKey === 'price_change') { av = priceOf(a, priceMap)?.change ?? 0; bv = priceOf(b, priceMap)?.change ?? 0 }
+      else if (sortKey === 'price_change_pct') { av = priceOf(a, priceMap)?.change_pct ?? 0; bv = priceOf(b, priceMap)?.change_pct ?? 0 }
       else if (weekDates.includes(sortKey)) { av = a.week_changes[sortKey] ?? 0; bv = b.week_changes[sortKey] ?? 0 }
       if (typeof av === 'string' && typeof bv === 'string') return sortDir === 'asc' ? av.localeCompare(bv) : bv.localeCompare(av)
       const diff = av === bv ? 0 : (av as number) - (bv as number) // 避免兩個 -Infinity 相減得 NaN
@@ -294,7 +292,7 @@ export function SkillDashboard({ market, searchQuery, industry = '', concept = '
       idx + 1, row.stock_code, row.stock_name || '', row.industry || '',
       ...weekDates.map(d => row.week_changes[d] ?? ''),
       row.total_change, row.latest_ratio,
-      ...(hasPrice ? [row.price?.close ?? '', row.price?.change ?? '', row.price?.change_pct ?? ''] : [])
+      ...(hasPrice ? [priceOf(row, priceMap)?.close ?? '', priceOf(row, priceMap)?.change ?? '', priceOf(row, priceMap)?.change_pct ?? ''] : [])
     ])
     const tabName = etfOnly ? 'ETF' : market === 'twse' ? '上市' : '上櫃'
     downloadCSV(`籌碼分析_${tabName}_${new Date().toISOString().slice(0,10)}.csv`, headers, csvRows)
@@ -316,7 +314,7 @@ export function SkillDashboard({ market, searchQuery, industry = '', concept = '
                             ※ 疑似減資或股權結構調整期間，集保股權分散表總股數或總股東人數與前一週相比出現異常變化，「上週持有%」及相關累計變動數值暫不具參考性，請以公開資訊觀測站公告為準
                 </div>
               )}
-      <StockTable rows={sortedRows} weekDates={weekDates} startIndex={0} sortKey={sortKey} sortDir={sortDir} onSort={handleSort} hasPrice={hasPrice} priceMap={priceMap} priceDate={priceDate} />
+      <StockTable rows={sortedRows} weekDates={weekDates} startIndex={0} sortKey={sortKey} sortDir={sortDir} onSort={handleSort} hasPrice={hasPrice} priceMap={priceMap} listDate={listDate} />
     </div>
   )
 }
