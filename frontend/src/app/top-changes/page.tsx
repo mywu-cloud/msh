@@ -57,7 +57,7 @@ interface BHResponse {
   data: BHRow[]
 }
 
-// recent_change：最近 6 週累計，為計分與入選依據；total_change 仍是 12 週累計，供信號標籤使用
+// recent_change：最近 6 週累計，為計分與入選依據；total_change 仍是 12 週累計，供熱力圖對照
 interface ScoredRow extends BHRow { score: number; recent_change: number }
 
 interface TechnicalPoint {
@@ -186,7 +186,7 @@ function ScoringExplanation({ useResonance, kThreshold, volumeMultiplier }: { us
       <p>基礎籌碼分數（滿分 80，只看最近 6 週）：6 週大股東持股比累計變動 × 4（最高40分）× 淨增比 ＋ 增持週數 × 5（單週 ≥ 0.05 個百分點才計，不需連續，最高30分）＋ 最新一週變動 × 5（僅正值計分，最高10分）。</p>
       <p>淨增比＝6 週淨變動 ÷ 各週變動絕對值總和，來回進出的股票會被打折；單一週占 6 週增持量超過 70% 時，累計分再減半。無資料的週不計分。此分數僅反映大股東籌碼集中度變化，不含股價或技術面因素。</p>
       <p>入選條件：6 週累計變動 &gt; 0 且最新持股比 &gt; 10%（持股比只作為門檻，不加分）。大股東＝持股超過 400 張（集保分級 12～15，不含差異數調整與合計）。</p>
-      <p>信號標籤：連增 ≥ 3 週且 12 週累計 &gt; 2 個百分點為「大股東持續買進」；最新一週 ≥ +1 個百分點為「單週大增，留意漲幅已反映」；連增 ≥ 8 週為「連增過久」；最新一週 &lt; −1 個百分點為「大股東減持警示」。</p>
+      <p>信號標籤：連增 ≥ 3 週且近 6 週累計 &gt; 2 個百分點為「大股東持續買進」；最新一週 ≥ +1 個百分點為「單週大增，留意漲幅已反映」；連增 ≥ 8 週為「連增過久」；最新一週 &lt; −1 個百分點為「大股東減持警示」。</p>
       <p>篩選排除：無產業別、ETF、存託憑證、創新板股票、已下市、特別股（以證券代碼格式判斷，例如4位數字加英文字母）；創新板股票並以名稱結尾「-創」或「-KY創」輔助排除（因部分創新板個股產業別欄位未標示為「創新板股票」）。</p>
       {useResonance ? (
         <p>技術指標共振加分（僅套用於籌碼分數前60名候選股，目前門檻：K值≤{kThreshold}、當日量能≥5日均量的{volumeMultiplier}倍）：KD黃金交叉且K值處於低檔（≤門檻）+10分；MACD柱狀圖由負轉正 +10分；成交量放大達門檻倍數以上 +10分，三項最高共+30分。若無法取得該股技術資料，此項加分以0分計。</p>
@@ -754,12 +754,13 @@ function DivergencePanel({ market }: { market: Market }) {
   const listDate = latestPriceDate(rows, priceMap)
   const priceDate = shortDate(listDate)
   const weekDates = data?.meta?.week_dates || []
-  // 與「起漲潛力」的同名標籤使用同一條件（12 週資料）
-  const strongBuy = rows.filter(r => isSustainedBuying(r, weekDates)).slice(0, 15)
-  // 減持警示維持以近 6 週累計判斷
-  const recent6 = weekDates.slice(-6)
-  const strongSell = rows
-    .map(r => ({ ...r, total_change: Math.round(recent6.reduce((s, d) => s + (r.week_changes[d] ?? 0), 0) * 100) / 100 }))
+  // 買進與減持都以近 6 週累計判斷；買進條件與「起漲潛力」的同名標籤相同
+  const rows6 = rows.map(r => ({ ...r, total_change: recentTotal(r, weekDates) }))
+  const strongBuy = rows6
+    .filter(r => isSustainedBuying(r, weekDates))
+    .sort((a, b) => b.total_change - a.total_change)
+    .slice(0, 20)
+  const strongSell = rows6
     .filter(r => (r.latest_change ?? 0) < -2 && r.total_change < 0)
     .sort((a, b) => a.latest_change! - b.latest_change!)
     .slice(0, 10)
@@ -781,14 +782,14 @@ function DivergencePanel({ market }: { market: Market }) {
     <div className="space-y-4">
       <div>
         <div className="flex items-center justify-between mb-2">
-          <h3 className="text-sm font-semibold text-red-700 flex items-center gap-1.5"><Flame className="w-4 h-4" />大股東持續買進（連增≥3週且12週累計&gt;2個百分點）</h3>
+          <h3 className="text-sm font-semibold text-red-700 flex items-center gap-1.5"><Flame className="w-4 h-4" />大股東持續買進（連增≥3週且近6週累計&gt;2個百分點）</h3>
           {strongBuy.length > 0 && (
-            <button onClick={() => handleDownload(strongBuy, '持續買進', '12週累計')} className="flex items-center gap-1 px-2 py-1 text-xs text-slate-500 hover:text-primary-600 hover:bg-slate-50 rounded">
+            <button onClick={() => handleDownload(strongBuy, '持續買進', '6週累計')} className="flex items-center gap-1 px-2 py-1 text-xs text-slate-500 hover:text-primary-600 hover:bg-slate-50 rounded">
               <Download className="w-3 h-3" />CSV下載
             </button>
           )}
         </div>
-        <HolderPriceTable totalLabel="12週累計" rows={strongBuy} weekDates={weekDates} priceMap={priceMap} listDate={listDate} emptyMessage="暫無符合條件標的" />
+        <HolderPriceTable totalLabel="6週累計" rows={strongBuy} weekDates={weekDates} priceMap={priceMap} listDate={listDate} emptyMessage="暫無符合條件標的" />
       </div>
       <div className="border-t border-slate-200 pt-4">
         <div className="flex items-center justify-between mb-2">

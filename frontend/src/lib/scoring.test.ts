@@ -78,10 +78,12 @@ test('各項上限：40 + 30 + 10 = 80', () => {
 
 const labels = (changes: (number | null)[], total_change: number) => getSignals(makeRow(changes, { total_change }), WEEKS).map(s => s.label)
 
-test('標籤：持續買進需連增 >= 3 週且累計 > 2', () => {
-  assert.deepEqual(labels([0.5, 0.5, 0.5], 2.01), ['大股東持續買進'])
-  assert.deepEqual(labels([0.5, 0.5, 0.5], 2), [])
-  assert.deepEqual(labels([0.5, 0.5], 5), [])
+test('標籤：持續買進需連增 >= 3 週且近 6 週累計 > 2，與 12 週累計無關', () => {
+  assert.deepEqual(labels([0, 0, 0, 0.7, 0.7, 0.61], 0), ['大股東持續買進'])
+  assert.deepEqual(labels([0, 0, 0, 0.7, 0.7, 0.6], 99), []) // 剛好 2.0
+  assert.deepEqual(labels([0, 3, 0, 0, 0.7, 0.7], 5), [])    // 連增只有 2 週
+  // 8114 於 20261218：12 週 +15.24，近 6 週只有 +0.35
+  assert.deepEqual(labels([-0.28, -0.23, -0.04, 0.15, 0.12, 0.63], 15.24), [])
 })
 
 test('標籤：單週 >= 1 個百分點、連增 >= 8 週、減持、null', () => {
