@@ -251,6 +251,27 @@ h1, h2, h3, h4, h5, h6 {
   outline: 2px solid var(--color-primary);
 }
 
+/* 12 週熱力圖色階：深淺色模式都是變動越大越醒目 */
+.heat-none { color: rgb(var(--slate-400)); }
+.heat-flat { background-color: rgb(var(--slate-50)); color: rgb(var(--slate-400)); }
+.heat-up-1 { background-color: #fef2f2; color: #b91c1c; }
+.heat-up-2 { background-color: #fecaca; color: #7f1d1d; }
+.heat-up-3 { background-color: #f87171; color: #450a0a; }
+.heat-up-4 { background-color: #dc2626; color: #ffffff; }
+.heat-down-1 { background-color: #f0fdf4; color: #15803d; }
+.heat-down-2 { background-color: #bbf7d0; color: #14532d; }
+.heat-down-3 { background-color: #4ade80; color: #052e16; }
+.heat-down-4 { background-color: #15803d; color: #ffffff; }
+html.dark .heat-up-1 { background-color: rgba(239, 68, 68, 0.10); color: #fca5a5; }
+html.dark .heat-up-2 { background-color: rgba(239, 68, 68, 0.26); color: #fecaca; }
+html.dark .heat-up-3 { background-color: rgba(239, 68, 68, 0.50); color: #ffffff; }
+html.dark .heat-up-4 { background-color: #dc2626; color: #ffffff; }
+html.dark .heat-down-1 { background-color: rgba(34, 197, 94, 0.09); color: #86efac; }
+html.dark .heat-down-2 { background-color: rgba(34, 197, 94, 0.22); color: #bbf7d0; }
+html.dark .heat-down-3 { background-color: rgba(34, 197, 94, 0.40); color: #ffffff; }
+html.dark .heat-down-4 { background-color: #15803d; color: #ffffff; }
+.heat-divider { border-left: 2px solid var(--color-primary); }
+
 /* ─── Navigation ─────────────────────────────────────────── */
 .nav-link {
   color: rgb(var(--slate-500));

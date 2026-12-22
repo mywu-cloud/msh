@@ -37,14 +37,14 @@ export function countStreak(row: Pick<ScorableRow, 'week_changes'>, weekDates: s
   return streak
 }
 
-/** 最近 6 週有資料的週變動；無資料（null）的週略過，不當成 0 以外的值。 */
-function recentChanges(row: Pick<ScorableRow, 'week_changes'>, weekDates: string[]): number[] {
-  return weekDates.slice(-SCORE_WEEKS).map(d => row.week_changes[d]).filter((v): v is number => v != null)
+/** 最近幾週（預設 6 週）有資料的週變動；無資料（null）的週略過，不當成 0 以外的值。 */
+function recentChanges(row: Pick<ScorableRow, 'week_changes'>, weekDates: string[], weeks = SCORE_WEEKS): number[] {
+  return weekDates.slice(-weeks).map(d => row.week_changes[d]).filter((v): v is number => v != null)
 }
 
-/** 最近 6 週累計變動（百分點）。 */
-export function recentTotal(row: Pick<ScorableRow, 'week_changes'>, weekDates: string[]): number {
-  return round2(recentChanges(row, weekDates).reduce((s, v) => s + v, 0))
+/** 最近幾週（預設 6 週）累計變動（百分點）。 */
+export function recentTotal(row: Pick<ScorableRow, 'week_changes'>, weekDates: string[], weeks = SCORE_WEEKS): number {
+  return round2(recentChanges(row, weekDates, weeks).reduce((s, v) => s + v, 0))
 }
 
 export interface ScoreBreakdown {
