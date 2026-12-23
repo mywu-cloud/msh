@@ -34,7 +34,7 @@ export function BackLink({ className = '' }: { className?: string }) {
         e.preventDefault()
         router.back()
       }}
-      className={`inline-flex items-center gap-1.5 text-sm text-slate-500 hover:text-slate-800 ${className}`}
+      className={`back-link inline-flex items-center gap-1.5 text-sm text-slate-500 hover:text-slate-800 ${className}`}
     >
       <ArrowLeft className="w-4 h-4" /> 返回
     </Link>
