@@ -5,6 +5,7 @@ import useSWR from 'swr'
 import { SkillDashboard } from '@/components/SkillDashboard'
 import { SearchBar } from '@/components/SearchBar'
 import { HolderNote } from '@/components/HolderNote'
+import { useUrlState } from '@/lib/useUrlState'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://msh-api.tw-mywu.workers.dev'
 const fetcher = (url: string) => fetch(url).then(r => r.json())
@@ -70,9 +71,9 @@ const TABS: { id: TabId; label: string; sub: string }[] = [
 
 export default function HomePage() {
   const [searchQuery, setSearchQuery] = useState('')
-  const [activeTab, setActiveTab] = useState<TabId>('twse')
-  const [twseIndustry, setTwseIndustry] = useState('')
-  const [tpexIndustry, setTpexIndustry] = useState('')
+  const [activeTab, setActiveTab] = useUrlState<TabId>('market', 'twse', ['twse', 'tpex'])
+  const [twseIndustry, setTwseIndustry] = useUrlState<string>('twse_industry', '')
+  const [tpexIndustry, setTpexIndustry] = useUrlState<string>('tpex_industry', '')
   const [twseConcept, setTwseConcept] = useState('')
   const [tpexConcept, setTpexConcept] = useState('')
 

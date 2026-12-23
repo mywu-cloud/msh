@@ -12,6 +12,7 @@ import type { HeatmapSort } from '@/lib/heatmap'
 import { HolderNote } from '@/components/HolderNote'
 import { LoadError } from '@/components/LoadError'
 import { fetcher } from '@/lib/fetcher'
+import { useUrlState } from '@/lib/useUrlState'
 import { StaleMark } from '@/components/StaleMark'
 import { isStale, latestPriceDate, priceOf, shortDate } from '@/lib/price'
 import type { PriceInfo, PriceMap } from '@/lib/price'
@@ -289,7 +290,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
   const [volumeMultiplier, setVolumeMultiplier] = useState(1.5)
   const [techMap, setTechMap] = useState<Record<string, TechnicalResponse | null>>({})
   const [techLoading, setTechLoading] = useState(false)
-  const [industryFilter, setIndustryFilter] = useState('')
+  const [industryFilter, setIndustryFilter] = useUrlState<string>('industry', '')
   const [minRatio, setMinRatio] = useState(0)
   const [maxRatio, setMaxRatio] = useState(100)
 
@@ -543,7 +544,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
 
 // ─── 本週主力異動 Panel ───────────────────────────────────────────────────────
 function WeeklyChangesPanel({ market }: { market: Market }) {
-  const [type, setType] = useState<'increase' | 'decrease'>('increase')
+  const [type, setType] = useUrlState<'increase' | 'decrease'>('type', 'increase', ['increase', 'decrease'])
   const { data, error, isLoading, mutate } = useSWR<BHResponse>(
     `${API_BASE}/api/big-holder-changes?market=${market}&limit=5000&sort=latest_change&weeks=6&include_price=1`,
     fetcher, { revalidateOnFocus: false, refreshInterval: 60000 }
@@ -616,7 +617,7 @@ const HEAT_LEGEND: [label: string, up: string, down: string][] = [
 ]
 
 function HeatmapPanel({ market }: { market: Market }) {
-  const [sort, setSort] = useState<HeatmapSort>('recent')
+  const [sort, setSort] = useUrlState<HeatmapSort>('sort', 'recent', ['recent', 'total', 'score'])
   const { data, error, isLoading, mutate } = useSWR<BHResponse>(
     `${API_BASE}/api/big-holder-changes?market=${market}&limit=5000&sort=total_change&weeks=12&include_price=1`,
     fetcher, { revalidateOnFocus: false }
@@ -932,8 +933,8 @@ const MARKETS: { id: Market; label: string }[] = [
 ]
 
 export default function TopChangesPage() {
-  const [panel, setPanel] = useState<Panel>('screener')
-  const [market, setMarket] = useState<Market>('twse')
+  const [panel, setPanel] = useUrlState<Panel>('panel', 'screener', PANELS.map(p => p.id))
+  const [market, setMarket] = useUrlState<Market>('market', 'twse', ['twse', 'tpex'])
 
   return (
     <div className="max-w-7xl mx-auto space-y-4">

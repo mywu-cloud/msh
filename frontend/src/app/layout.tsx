@@ -1,3 +1,4 @@
+import { PathTracker } from '@/components/BackLink'
 import type { Metadata, Viewport } from 'next'
 import './globals.css'
 import { Header } from '@/components/Header'
@@ -38,6 +39,7 @@ export default function RootLayout({
         <link rel="icon" href="/favicon.ico" />
       </head>
       <body className="bg-surface-bg min-h-screen flex flex-col">
+        <PathTracker />
         <Header />
         <main className="flex-1 mx-auto w-full px-3 sm:px-4 py-4 sm:py-6 max-w-[1300px]">
           {children}
