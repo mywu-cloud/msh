@@ -1,8 +1,8 @@
 'use client'
 
 import useSWR from 'swr'
-import { ArrowLeft, AlertTriangle, TrendingUp, TrendingDown, Users, BarChart2, DollarSign, Building2, Activity } from 'lucide-react'
-import Link from 'next/link'
+import { AlertTriangle, TrendingUp, TrendingDown, Users, BarChart2, DollarSign, Building2, Activity } from 'lucide-react'
+import { BackLink } from '@/components/BackLink'
 import { HolderHeatmap } from '@/components/HolderHeatmap'
 import { TechnicalCharts } from '@/components/TechnicalCharts'
 import { ratioChange } from '@holder-groups'
@@ -133,9 +133,7 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
   if (distError || !dist) {
     return (
       <div className="max-w-4xl mx-auto px-4 py-6">
-        <Link href="/" className="inline-flex items-center gap-1.5 text-sm text-slate-500 hover:text-slate-800 mb-4">
-          <ArrowLeft className="w-4 h-4" /> 返回首頁
-        </Link>
+        <BackLink className="mb-4" />
         <div className="flex flex-col items-center justify-center py-24 text-slate-400 text-sm gap-2">
           <AlertTriangle className="w-6 h-6" />
           <span>找不到股票 {code} 的資料</span>
@@ -151,9 +149,7 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
     <div className="max-w-5xl mx-auto px-4 py-6 space-y-5">
       {/* Header */}
       <div className="flex items-start gap-3 flex-wrap">
-        <Link href="/" className="inline-flex items-center gap-1.5 text-sm text-slate-500 hover:text-slate-800 mt-1">
-          <ArrowLeft className="w-4 h-4" /> 返回
-        </Link>
+        <BackLink className="mt-1" />
         <div className="flex-1">
           <div className="flex items-center gap-3 flex-wrap">
             <h1 className="text-2xl font-bold text-slate-800">
