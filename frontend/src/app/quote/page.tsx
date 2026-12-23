@@ -9,7 +9,7 @@ import { StockDetailClient } from '../stock/[code]/StockDetailClient'
 /** /quote/?code=2344：不需預先產生頁面，所以 ETF 與新上市股票也能開啟（供其他網站連結）。 */
 function Quote() {
   const code = parseCode(useSearchParams().get('code'))
-  if (code) return <StockDetailClient key={code} code={code} />
+  if (code) return <StockDetailClient key={code} code={code} defaultView="price" />
   return (
     <div className="max-w-5xl mx-auto px-4 py-6">
       <BackLink />

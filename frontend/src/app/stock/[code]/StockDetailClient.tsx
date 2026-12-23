@@ -1,5 +1,6 @@
 'use client'
 
+import { useEffect, useState } from 'react'
 import useSWR from 'swr'
 import { AlertTriangle, TrendingUp, Users, BarChart2 } from 'lucide-react'
 import { BackLink } from '@/components/BackLink'
@@ -48,8 +49,12 @@ interface StockSummary {
   weekly_ratios: Array<{ date: string; big: number | null; upper?: number | null; mid: number | null; small: number | null }>
 }
 
+type View = 'price' | 'holders'
+
 interface StockDetailClientProps {
   code: string
+  /** 先顯示哪個頁籤：從大股東籌碼進來看籌碼，從其他網站進來看股價 */
+  defaultView?: View
 }
 
 function formatDate(d: string): string {
@@ -62,31 +67,50 @@ function formatRatio(v: number | null | undefined): string {
   return v == null ? '—' : v.toFixed(2) + '%'
 }
 
-function TrendCard({ label, trend }: { label: string; trend: HolderTrend }) {
+const tone = (v: number | null | undefined) => (!v ? 'text-slate-600' : v > 0 ? 'text-red-600' : 'text-green-600')
+const signed = (v: number | null | undefined) => (v == null ? '無資料' : (v > 0 ? '+' : '') + v.toFixed(2))
+const arrow = (v: number | null | undefined) => (v == null ? '' : v > 0 ? '▲ ' : v < 0 ? '▼ ' : '─ ')
+
+function TrendCard({ label, range, ratio, trend }: { label: string; range: string; ratio?: number | null; trend: HolderTrend }) {
   const { week, recent } = trend
-  const tone = (v: number | null) => (v == null || v === 0 ? 'text-slate-600' : v > 0 ? 'text-red-600' : 'text-green-600')
-  const signed = (v: number | null) => (v == null ? '無資料' : (v > 0 ? '+' : '') + v.toFixed(2))
-  const box = week == null || week === 0 ? 'bg-slate-50 border-slate-200' : week > 0 ? 'bg-red-50 border-red-200' : 'bg-green-50 border-green-200'
+  const box = !week ? 'bg-slate-50 border-slate-200' : week > 0 ? 'bg-red-50 border-red-200' : 'bg-green-50 border-green-200'
   return (
     <div className="bg-white rounded-xl border border-slate-200 p-4">
-      <div className="text-xs text-slate-500 mb-2">{label}</div>
-      <div className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-sm font-bold ${box} ${tone(week)}`}>
-        {week != null && <span>{week > 0 ? '▲' : week < 0 ? '▼' : '─'}</span>}
-        <span>{signed(week)}</span>
+      <div className="text-sm font-semibold text-slate-800">{label}</div>
+      <div className="text-xs text-slate-500">持有 {range}</div>
+      <div className="mt-2 text-xs text-slate-500">合計持股 <span className="text-lg font-bold text-slate-800">{formatRatio(ratio)}</span></div>
+      <div className="mt-2 flex items-center gap-1.5 text-xs text-slate-500">
+        本週增減
+        <span className={`px-2 py-0.5 rounded-lg border text-sm font-bold ${box} ${tone(week)}`}>{arrow(week)}{signed(week)}</span>
       </div>
-      <div className="text-xs text-slate-500 mt-2">近 6 週累計 <span className={`font-medium ${tone(recent)}`}>{signed(recent)}</span></div>
+      <div className="text-xs text-slate-500 mt-1.5">近 6 週累計 <span className={`font-medium ${tone(recent)}`}>{signed(recent)}</span></div>
     </div>
   )
 }
 
-const TREND_CARDS: { key: HolderKey; label: string }[] = [
-  { key: 'big', label: '大股東週增減' },
-  { key: 'upper', label: '中實戶週增減' },
-  { key: 'mid', label: '中股東週增減' },
-  { key: 'small', label: '小股東週增減' },
+/** 張數範圍需與 backend/src/holder-groups.ts 一致 */
+const TREND_CARDS: { key: HolderKey; label: string; range: string }[] = [
+  { key: 'big', label: '大股東', range: '超過 400 張' },
+  { key: 'upper', label: '中實戶', range: '超過 100～400 張' },
+  { key: 'mid', label: '中股東', range: '超過 10～100 張' },
+  { key: 'small', label: '小股東', range: '10 張以下' },
 ]
 
-export function StockDetailClient({ code }: StockDetailClientProps) {
+/** 記住使用者選的頁籤，換下一檔時不必重選；兩種入口分開記，只在本次瀏覽有效。 */
+function useView(initial: View): [View, (v: View) => void] {
+  const key = `msh-stock-view:${initial}`
+  const [view, setView] = useState<View>(initial)
+  useEffect(() => {
+    try {
+      const saved = sessionStorage.getItem(key)
+      if (saved === 'price' || saved === 'holders') setView(saved)
+    } catch { /* 無法使用 sessionStorage 時用預設頁籤 */ }
+  }, [key])
+  return [view, v => { setView(v); try { sessionStorage.setItem(key, v) } catch { /* 同上 */ } }]
+}
+
+export function StockDetailClient({ code, defaultView = 'holders' }: StockDetailClientProps) {
+  const [view, setView] = useView(defaultView)
   const opts = { revalidateOnFocus: false, shouldRetryOnError: false }
   const { data: dist, isLoading: distLoading } = useSWR<DistributionResponse>(`${API_BASE}/api/distribution/${code}`, fetcher, opts)
   const { data: summary, isLoading: summaryLoading } = useSWR<StockSummary>(`${API_BASE}/api/stock/${code}`, fetcher, opts)
@@ -102,6 +126,27 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
   const price = last && last.change != null && last.changePct != null && (!listed || last.date > (listed.trade_date || ''))
     ? { close: last.close, change: last.change, change_pct: last.changePct, trade_date: last.date }
     : listed
+
+  const trends = Object.fromEntries(
+    TREND_CARDS.map(c => [c.key, holderTrend(summary?.weekly_ratios || [], summary?.week_dates || [], c.key)])
+  ) as Record<HolderKey, HolderTrend>
+  const latestRatios = summary?.weekly_ratios?.[summary.weekly_ratios.length - 1]
+  const hasHolders = !!dist?.data?.length
+
+  const tabs: { key: View; label: string; summary: React.ReactNode }[] = [
+    {
+      key: 'price', label: '股價走勢',
+      summary: price
+        ? <>收盤 <b className="text-slate-800">{price.close.toFixed(2)}</b> <span className={tone(price.change)}>{arrow(price.change)}{Math.abs(price.change_pct).toFixed(2)}%</span></>
+        : klineLoading ? '載入中...' : '無資料',
+    },
+    {
+      key: 'holders', label: '大股東籌碼',
+      summary: hasHolders && latestRatios
+        ? <>持股 <b className="text-slate-800">{formatRatio(latestRatios.big)}</b> <span className="whitespace-nowrap sm:ml-2">本週 <span className={tone(trends.big.week)}>{arrow(trends.big.week)}{signed(trends.big.week)}</span></span></>
+        : holdersLoading ? '載入中...' : '無資料',
+    },
+  ]
 
   return (
     <div className="max-w-5xl mx-auto sm:px-4 py-2 sm:py-6 space-y-5">
@@ -135,9 +180,41 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
         )}
       </div>
 
-      <PriceSection data={kline} error={klineError} isLoading={klineLoading} />
+      {/* 頁籤本身帶摘要，不必切換或往下捲就能看到大股東增減 */}
+      <div role="tablist" aria-label="個股資料" className="grid grid-cols-2 gap-2 sm:gap-3">
+        {tabs.map(t => {
+          const on = t.key === view
+          return (
+            <button
+              key={t.key} type="button" role="tab" id={`tab-${t.key}`} aria-selected={on} aria-controls={`panel-${t.key}`}
+              onClick={() => setView(t.key)}
+              className={`text-left rounded-xl border-2 px-3 sm:px-4 py-2.5 bg-white transition-colors ${on ? 'border-primary-500' : 'border-slate-200 hover:border-slate-400'}`}
+            >
+              <span className={`block text-lg font-bold ${on ? 'text-primary-600' : 'text-slate-700'}`}>{t.label}</span>
+              <span className="block text-xs sm:text-sm text-slate-500 mt-0.5">{t.summary}</span>
+            </button>
+          )
+        })}
+      </div>
 
-      {!dist?.data?.length && (
+      {view === 'price' && (
+        <div role="tabpanel" id="panel-price" aria-labelledby="tab-price">
+          <PriceSection data={kline} error={klineError} isLoading={klineLoading} />
+        </div>
+      )}
+
+      {view === 'holders' && <div role="tabpanel" id="panel-holders" aria-labelledby="tab-holders" className="space-y-5">
+      <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+        <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+          <Users className="w-5 h-5 text-primary-500" />大股東籌碼：誰在增加持股？
+        </h2>
+        <p className="text-sm text-slate-600 mt-1.5">
+          依集保公司每週公布的股權分散表，把股東按持有張數分成四組，看各組合計持股占全部股數的比率怎麼變。
+          <b className="text-slate-800">大股東比率上升，代表股票往大戶集中；下降代表分散到較小的股東。</b>
+        </p>
+      </div>
+
+      {!hasHolders && (
         <div className="flex items-center justify-center gap-2 py-10 text-slate-500 text-sm">
           {holdersLoading ? '大股東籌碼載入中...' : <><AlertTriangle className="w-4 h-4" />目前沒有 {code} 的大股東持股資料</>}
         </div>
@@ -146,20 +223,14 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
       {/* Summary Cards */}
       {summary && (
         <>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           {TREND_CARDS.map(c => (
-            <TrendCard key={c.key} label={c.label} trend={holderTrend(summary.weekly_ratios || [], summary.week_dates || [], c.key)} />
+            <TrendCard key={c.key} label={c.label} range={c.range} ratio={latestRatios?.[c.key]} trend={trends[c.key]} />
           ))}
-          <div className="bg-white rounded-xl border border-slate-200 p-4">
-            <div className="flex items-center gap-1.5 mb-2">
-              <Users className="w-3.5 h-3.5 text-slate-400" />
-              <span className="text-xs text-slate-500">總股東人數</span>
-            </div>
-            <div className="text-lg font-bold text-slate-800">{summary.total_holders.toLocaleString()}</div>
-          </div>
         </div>
-        <p className="text-xs text-slate-500 -mt-2">
-          單位為百分點；大字為最新一週（{shortDate(summary.week_dates?.[summary.week_dates.length - 1] || '')}）與前一週相比，近 6 週累計與「起漲潛力」評分的期間相同。
+        <p className="text-xs text-slate-500 !mt-3">
+          總股東人數 <b className="text-slate-700">{summary.total_holders.toLocaleString()}</b> 人。
+          增減單位為百分點：本週是 {shortDate(summary.week_dates?.[summary.week_dates.length - 1] || '')} 與前一週相比，不是買賣張數。1 張 = 1,000 股。僅供參考，不構成投資建議。
         </p>
         </>
       )}
@@ -221,6 +292,7 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
           </div>
         </div>
       )}
+      </div>}
     </div>
   )
 }
