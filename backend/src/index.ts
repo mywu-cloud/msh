@@ -11,6 +11,8 @@ import {
   TPEX_SOURCES, TWSE_SOURCES, UPSERT_PRICES_SQL,
 } from "./prices";
 import type { MarketResult, PriceInfo } from "./prices";
+import { loadKline } from "./kline";
+import type { FinMindPriceRow } from "./kline";
 import { markWeeksDirty, recentWeeks, reconcileWeeks, summaryColumns, weeklySource } from "./weekly-summary";
 
 export interface Env {
@@ -159,7 +161,7 @@ interface KlineRow { date: string; open: number; high: number; low: number; clos
 
 const FINMIND_API = "https://api.finmindtrade.com/api/v4/data";
 
-async function fetchFinMindKline(code: string, token: string, startDate: string): Promise<KlineRow[]> {
+async function fetchFinMindPrice(code: string, token: string, startDate: string): Promise<FinMindPriceRow[]> {
   const url = `${FINMIND_API}?dataset=TaiwanStockPrice&data_id=${code}&start_date=${startDate}&token=${encodeURIComponent(token)}`;
   const res = await fetch(url, {
     headers: { "User-Agent": "MSH-API/3.0" },
@@ -168,10 +170,14 @@ async function fetchFinMindKline(code: string, token: string, startDate: string)
   if (!res.ok) throw new Error(`FinMind HTTP ${res.status}`);
   const json = await res.json() as {
     status?: number; msg?: string;
-    data?: Array<{ date: string; open: number; max: number; min: number; close: number; Trading_Volume: number }>;
+    data?: FinMindPriceRow[];
   };
   if (json.status !== 200 || !Array.isArray(json.data)) throw new Error(`FinMind error: ${json.msg || "unknown"}`);
-  return json.data
+  return json.data;
+}
+
+async function fetchFinMindKline(code: string, token: string, startDate: string): Promise<KlineRow[]> {
+  return (await fetchFinMindPrice(code, token, startDate))
     .map(d => ({ date: d.date.replace(/-/g, ""), open: d.open, high: d.max, low: d.min, close: d.close, volume: d.Trading_Volume }))
     .filter(d => d.close > 0)
     .sort((a, b) => a.date.localeCompare(b.date));
@@ -223,14 +229,14 @@ function calcEMA(values: number[], period: number): number[] {
   return out;
 }
 
-// MACD (12, 26, 9); histogram uses Taiwan convention (DIF-DEA)*2
+// MACD (12, 26, 9)；柱狀圖 = DIF - MACD（不乘 2），與前端 lib/kline.ts 一致
 function calcMACD(rows: KlineRow[]): Array<{ dif: number; dea: number; hist: number }> {
   const closes = rows.map(r => r.close);
   const ema12 = calcEMA(closes, 12);
   const ema26 = calcEMA(closes, 26);
   const dif = closes.map((_, i) => ema12[i] - ema26[i]);
   const dea = calcEMA(dif, 9);
-  return dif.map((v, i) => ({ dif: v, dea: dea[i], hist: (v - dea[i]) * 2 }));
+  return dif.map((v, i) => ({ dif: v, dea: dea[i], hist: v - dea[i] }));
 }
 
 async function initDb(env: Env): Promise<void> {
@@ -819,7 +825,7 @@ async function handleStockDetail(request: Request, env: Env, stockCode: string):
 async function handleTechnical(request: Request, env: Env, stockCode: string): Promise<Response> {
   if (!stockCode || !/^[0-9A-Z]{4,8}$/i.test(stockCode)) return errorResponse("Invalid stock code");
   const code = stockCode.toUpperCase();
-  const cacheKey = `technical:v1:${code}`;
+  const cacheKey = `technical:v2:${code}`;
   const cached = env.CACHE ? await env.CACHE.get(cacheKey) : null;
   if (cached) return new Response(cached, { headers: { ...CORS_HEADERS, "X-Cache": "HIT" } });
 
@@ -895,6 +901,25 @@ async function handleTechnical(request: Request, env: Env, stockCode: string): P
   } catch (err) {
     console.error("handleTechnical error:", err);
     return errorResponse("Technical indicator query failed: " + String(err), 500);
+  }
+}
+
+// ─── handleKline (FinMind: 個股頁的 K 線與股價表) ───────────────────────────
+async function handleKline(env: Env, stockCode: string): Promise<Response> {
+  if (!/^[0-9A-Z]{4,8}$/i.test(stockCode)) return errorResponse("Invalid stock code");
+  const code = stockCode.toUpperCase();
+  const token = env.FINMIND_TOKEN;
+  if (!token) return errorResponse("FINMIND_TOKEN not configured on this Worker", 501);
+  try {
+    const { entry, cache, stale } = await loadKline(code, env.CACHE, start => fetchFinMindPrice(code, token, start), Date.now());
+    if (!entry.rows.length) return errorResponse("No price data for this stock code", 404);
+    return new Response(
+      JSON.stringify({ stock_code: code, source: "finmind", adjusted: false, stale, rows: entry.rows }),
+      { headers: { ...CORS_HEADERS, "X-Cache": cache } },
+    );
+  } catch (err) {
+    console.error("handleKline error:", err);
+    return errorResponse("Price source unavailable", 502);
   }
 }
 
@@ -1335,6 +1360,8 @@ export default {
   if (stockMatch) return handleStockDetail(request, env, stockMatch[1]);
     const techMatch = path.match(/^\/api\/technical\/([A-Z0-9]+)$/i);
     if (techMatch) return handleTechnical(request, env, techMatch[1]);
+    const klineMatch = path.match(/^\/api\/kline\/([A-Z0-9]+)$/i);
+    if (klineMatch) return handleKline(env, klineMatch[1]);
   if (path === "/api/all-stocks" || path === "/api/all-stocks/") return handleAllStocks(env);
   if (path === "/api/upsert-stock" || path === "/api/upsert-stock/") return handleUpsertStock(request, env);
     if (path === "/api/fix-dates" || path === "/api/fix-dates/") return handleFixDates(request, env);
@@ -1351,6 +1378,7 @@ export default {
           "GET /api/search?q=keyword",
           "GET /api/stats",
           "GET /api/technical/:stockCode (daily volume + KD + MACD, requires FINMIND_TOKEN)",
+          "GET /api/kline/:stockCode (近 3 年日 K：[日期, 開, 高, 低, 收, 成交股數]，未還原，需 FINMIND_TOKEN)",
           "GET /api/industries?market=twse|tpex",
       "GET /api/concepts?market=twse|tpex (概念股標籤與 stock_code 對應清單)",
       "POST /api/admin/concepts {stock_code, concepts:[]} (覆寫該股票的概念標籤)",

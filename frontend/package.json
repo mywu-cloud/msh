@@ -17,6 +17,7 @@
           "swr": "^2.2.0",
           "clsx": "^2.1.0",
           "date-fns": "^3.6.0",
+          "lightweight-charts": "^5.0.0",
           "lucide-react": "^0.379.0"
     },
     "devDependencies": {
