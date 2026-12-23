@@ -6,6 +6,9 @@ import Link from 'next/link'
 import { HolderHeatmap } from '@/components/HolderHeatmap'
 import { TechnicalCharts } from '@/components/TechnicalCharts'
 import { ratioChange } from '@holder-groups'
+import { holderTrend } from '@/lib/holderTrend'
+import type { HolderKey, HolderTrend } from '@/lib/holderTrend'
+import { shortDate } from '@/lib/price'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://msh-api.tw-mywu.workers.dev'
 const fetcher = (url: string) => fetch(url).then(r => r.json())
@@ -36,10 +39,6 @@ interface StockSummary {
   stock_name: string
   market: string
   industry: string
-  big_holder_trend: number | null
-  upper_holder_trend?: number | null
-  mid_holder_trend: number | null
-  small_holder_trend: number | null
   total_holders: number
   latest_ratio: number | null
   price?: { close: number; change: number; change_pct: number; trade_date?: string } | null
@@ -79,22 +78,29 @@ function formatRatio(v: number | null | undefined): string {
   return v == null ? '—' : v.toFixed(2) + '%'
 }
 
-function TrendBadge({ value: raw, label }: { value: number | null | undefined; label: string }) {
-  const value = raw ?? 0
-  const isPos = value > 0
-  const isNeg = value < 0
-  const colorClass = isPos ? 'text-red-600 bg-red-50 border-red-200' : isNeg ? 'text-green-600 bg-green-50 border-green-200' : 'text-slate-600 bg-slate-50 border-slate-200'
-  const arrow = isPos ? '▲' : isNeg ? '▼' : '─'
+function TrendCard({ label, trend }: { label: string; trend: HolderTrend }) {
+  const { week, recent } = trend
+  const tone = (v: number | null) => (v == null || v === 0 ? 'text-slate-600' : v > 0 ? 'text-red-600' : 'text-green-600')
+  const signed = (v: number | null) => (v == null ? '無資料' : (v > 0 ? '+' : '') + v.toFixed(2))
+  const box = week == null || week === 0 ? 'bg-slate-50 border-slate-200' : week > 0 ? 'bg-red-50 border-red-200' : 'bg-green-50 border-green-200'
   return (
     <div className="bg-white rounded-xl border border-slate-200 p-4">
       <div className="text-xs text-slate-500 mb-2">{label}</div>
-      <div className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-sm font-bold ${colorClass}`}>
-        <span>{arrow}</span>
-        <span>{raw == null ? '無資料' : `${isPos ? '+' : ''}${value.toFixed(2)}%`}</span>
+      <div className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-sm font-bold ${box} ${tone(week)}`}>
+        {week != null && <span>{week > 0 ? '▲' : week < 0 ? '▼' : '─'}</span>}
+        <span>{signed(week)}</span>
       </div>
+      <div className="text-xs text-slate-500 mt-2">近 6 週累計 <span className={`font-medium ${tone(recent)}`}>{signed(recent)}</span></div>
     </div>
   )
 }
+
+const TREND_CARDS: { key: HolderKey; label: string }[] = [
+  { key: 'big', label: '大股東週增減' },
+  { key: 'upper', label: '中實戶週增減' },
+  { key: 'mid', label: '中股東週增減' },
+  { key: 'small', label: '小股東週增減' },
+]
 
 export function StockDetailClient({ code }: StockDetailClientProps) {
   const { data: dist, error: distError, isLoading: distLoading } = useSWR<DistributionResponse>(
@@ -177,11 +183,11 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
 
       {/* Summary Cards */}
       {summary && (
+        <>
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-          <TrendBadge value={summary.big_holder_trend} label="大股東週增減" />
-          <TrendBadge value={summary.upper_holder_trend} label="中實戶週增減" />
-          <TrendBadge value={summary.mid_holder_trend} label="中股東週增減" />
-          <TrendBadge value={summary.small_holder_trend} label="小股東週增減" />
+          {TREND_CARDS.map(c => (
+            <TrendCard key={c.key} label={c.label} trend={holderTrend(summary.weekly_ratios || [], summary.week_dates || [], c.key)} />
+          ))}
           <div className="bg-white rounded-xl border border-slate-200 p-4">
             <div className="flex items-center gap-1.5 mb-2">
               <Users className="w-3.5 h-3.5 text-slate-400" />
@@ -190,6 +196,10 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
             <div className="text-lg font-bold text-slate-800">{summary.total_holders.toLocaleString()}</div>
           </div>
         </div>
+        <p className="text-xs text-slate-500 -mt-2">
+          單位為百分點；大字為最新一週（{shortDate(summary.week_dates?.[summary.week_dates.length - 1] || '')}）與前一週相比，近 6 週累計與「起漲潛力」評分的期間相同。
+        </p>
+        </>
       )}
 
       {/* Holder Distribution Heatmap */}
