@@ -1,17 +1,19 @@
 'use client'
 
 import useSWR from 'swr'
-import { AlertTriangle, TrendingUp, TrendingDown, Users, BarChart2, DollarSign, Building2, Activity } from 'lucide-react'
+import { AlertTriangle, TrendingUp, Users, BarChart2 } from 'lucide-react'
 import { BackLink } from '@/components/BackLink'
 import { HolderHeatmap } from '@/components/HolderHeatmap'
-import { TechnicalCharts } from '@/components/TechnicalCharts'
+import { PriceSection } from '@/components/PriceSection'
 import { ratioChange } from '@holder-groups'
 import { holderTrend } from '@/lib/holderTrend'
 import type { HolderKey, HolderTrend } from '@/lib/holderTrend'
 import { shortDate } from '@/lib/price'
+import { fetcher } from '@/lib/fetcher'
+import { buildPoints, toBars } from '@/lib/kline'
+import type { KlineResponse } from '@/lib/kline'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://msh-api.tw-mywu.workers.dev'
-const fetcher = (url: string) => fetch(url).then(r => r.json())
 
 interface DistributionResponse {
   stock_code: string
@@ -44,24 +46,6 @@ interface StockSummary {
   price?: { close: number; change: number; change_pct: number; trade_date?: string } | null
   week_dates: string[]
   weekly_ratios: Array<{ date: string; big: number | null; upper?: number | null; mid: number | null; small: number | null }>
-}
-
-interface TechnicalPoint {
-  date: string
-  close: number
-  volume: number
-  k: number
-  d: number
-  dif: number
-  dea: number
-  hist: number
-}
-
-interface TechnicalResponse {
-  stock_code: string
-  source: string
-  latest: TechnicalPoint
-  series: TechnicalPoint[]
 }
 
 interface StockDetailClientProps {
@@ -103,57 +87,31 @@ const TREND_CARDS: { key: HolderKey; label: string }[] = [
 ]
 
 export function StockDetailClient({ code }: StockDetailClientProps) {
-  const { data: dist, error: distError, isLoading: distLoading } = useSWR<DistributionResponse>(
-    `${API_BASE}/api/distribution/${code}`,
-    fetcher, { revalidateOnFocus: false }
-  )
+  const opts = { revalidateOnFocus: false, shouldRetryOnError: false }
+  const { data: dist, isLoading: distLoading } = useSWR<DistributionResponse>(`${API_BASE}/api/distribution/${code}`, fetcher, opts)
+  const { data: summary, isLoading: summaryLoading } = useSWR<StockSummary>(`${API_BASE}/api/stock/${code}`, fetcher, opts)
+  const { data: kline, error: klineError, isLoading: klineLoading } = useSWR<KlineResponse>(`${API_BASE}/api/kline/${code}`, fetcher, opts)
 
-  const { data: summary, isLoading: summaryLoading } = useSWR<StockSummary>(
-    `${API_BASE}/api/stock/${code}`,
-    fetcher, { revalidateOnFocus: false }
-  )
+  const holdersLoading = distLoading || summaryLoading
+  const stockName = summary?.stock_name || dist?.stock_name || ''
+  const latestDate = dist?.data?.[0]?.date || ''
 
-  const { data: technical, error: technicalError, isLoading: technicalLoading } = useSWR<TechnicalResponse>(
-    `${API_BASE}/api/technical/${code}`,
-    fetcher, { revalidateOnFocus: false, shouldRetryOnError: false }
-  )
-
-  const isLoading = distLoading || summaryLoading
-
-  if (isLoading) {
-    return (
-      <div className="max-w-4xl mx-auto px-4 py-6">
-        <div className="flex items-center justify-center py-24 text-slate-400 text-sm">
-          <span className="animate-spin mr-2 text-xl">⟳</span>載入中...
-        </div>
-      </div>
-    )
-  }
-
-  if (distError || !dist) {
-    return (
-      <div className="max-w-4xl mx-auto px-4 py-6">
-        <BackLink className="mb-4" />
-        <div className="flex flex-col items-center justify-center py-24 text-slate-400 text-sm gap-2">
-          <AlertTriangle className="w-6 h-6" />
-          <span>找不到股票 {code} 的資料</span>
-        </div>
-      </div>
-    )
-  }
-
-  const stockName = summary?.stock_name || dist.stock_name || ''
-  const latestDate = dist.data?.[0]?.date || ''
+  // 標題價格取較新的一份：每日收盤價排程，或 K 線最後一日
+  const last = kline?.rows?.length ? buildPoints(toBars(kline.rows.slice(-2)), 'D').pop() : undefined
+  const listed = summary?.price
+  const price = last && last.change != null && last.changePct != null && (!listed || last.date > (listed.trade_date || ''))
+    ? { close: last.close, change: last.change, change_pct: last.changePct, trade_date: last.date }
+    : listed
 
   return (
-    <div className="max-w-5xl mx-auto px-4 py-6 space-y-5">
+    <div className="max-w-5xl mx-auto sm:px-4 py-2 sm:py-6 space-y-5">
       {/* Header */}
       <div className="flex items-start gap-3 flex-wrap">
         <BackLink className="mt-1" />
         <div className="flex-1">
           <div className="flex items-center gap-3 flex-wrap">
             <h1 className="text-2xl font-bold text-slate-800">
-              <span>{dist.stock_code}</span>
+              <span>{code}</span>
               {stockName && <span className="ml-2 text-lg font-normal text-slate-600">{stockName}</span>}
             </h1>
             {summary?.industry && (
@@ -163,19 +121,27 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
               <span className="text-xs px-2 py-1 rounded-full bg-slate-100 text-slate-600">{summary.market === 'twse' ? '上市' : summary.market === 'tpex' ? '上櫃' : summary.market}</span>
             )}
           </div>
-          <p className="text-xs text-slate-400 mt-1">最新資料：{formatDate(latestDate)} · 共 {dist.weeks_count} 週</p>
+          {latestDate && <p className="text-xs text-slate-400 mt-1">籌碼資料：{formatDate(latestDate)} · 共 {dist?.weeks_count} 週</p>}
         </div>
         {/* Price box */}
-        {summary?.price && (
+        {price && (
           <div className="bg-white rounded-xl border border-slate-200 px-4 py-3 text-right min-w-[120px]">
-            <div className="text-2xl font-bold text-slate-800">{summary.price.close.toFixed(2)}</div>
-            <div className={`text-sm font-medium ${summary.price.change > 0 ? 'text-red-600' : summary.price.change < 0 ? 'text-green-600' : 'text-slate-500'}`}>
-              {summary.price.change > 0 ? '+' : ''}{summary.price.change.toFixed(2)} ({summary.price.change > 0 ? '+' : ''}{summary.price.change_pct.toFixed(2)}%)
+            <div className="text-2xl font-bold text-slate-800">{price.close.toFixed(2)}</div>
+            <div className={`text-sm font-medium ${price.change > 0 ? 'text-red-600' : price.change < 0 ? 'text-green-600' : 'text-slate-500'}`}>
+              {price.change > 0 ? '+' : ''}{price.change.toFixed(2)} ({price.change > 0 ? '+' : ''}{price.change_pct.toFixed(2)}%)
             </div>
-            <div className="text-xs text-slate-400 mt-0.5">{summary.price.trade_date ? formatDate(summary.price.trade_date) + ' ' : ''}收盤價</div>
+            <div className="text-xs text-slate-400 mt-0.5">{price.trade_date ? formatDate(price.trade_date) + ' ' : ''}收盤價</div>
           </div>
         )}
       </div>
+
+      <PriceSection data={kline} error={klineError} isLoading={klineLoading} />
+
+      {!dist?.data?.length && (
+        <div className="flex items-center justify-center gap-2 py-10 text-slate-500 text-sm">
+          {holdersLoading ? '大股東籌碼載入中...' : <><AlertTriangle className="w-4 h-4" />目前沒有 {code} 的大股東持股資料</>}
+        </div>
+      )}
 
       {/* Summary Cards */}
       {summary && (
@@ -199,7 +165,7 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
       )}
 
       {/* Holder Distribution Heatmap */}
-      <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+      {dist && dist.data?.length > 0 && <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
         <h2 className="text-sm font-semibold text-slate-700 mb-4 flex items-center gap-1.5">
           <BarChart2 className="w-4 h-4 text-primary-500" />
           持股分布趨勢（各級距持股比率）
@@ -209,7 +175,7 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
           stockCode={dist.stock_code}
           stockName={stockName}
         />
-      </div>
+      </div>}
 
       {/* Big Holder Ratio Trend */}
       {summary && summary.weekly_ratios && summary.weekly_ratios.length > 0 && (
@@ -253,73 +219,6 @@ export function StockDetailClient({ code }: StockDetailClientProps) {
               </tbody>
             </table>
           </div>
-        </div>
-      )}
-
-      {/* Technical Indicators (FinMind: volume / KD / MACD) */}
-      {!technicalLoading && (
-        <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-          <h2 className="text-sm font-semibold text-slate-700 mb-3 flex items-center gap-1.5">
-            <Activity className="w-4 h-4 text-primary-500" />
-            技術指標分析（日成交量 / KD / MACD）
-          </h2>
-          {technical && !(technical as unknown as { error?: string }).error && technical.latest ? (
-            <>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4">
-                <div className="bg-slate-50 rounded-lg p-3">
-                  <div className="text-xs text-slate-500 mb-1">日成交量（股）</div>
-                  <div className="text-base font-bold text-slate-800">{technical.latest.volume.toLocaleString()}</div>
-                </div>
-                <div className="bg-slate-50 rounded-lg p-3">
-                  <div className="text-xs text-slate-500 mb-1">K值 / D值</div>
-                  <div className="text-base font-bold text-slate-800">{technical.latest.k.toFixed(1)} / {technical.latest.d.toFixed(1)}</div>
-                </div>
-                <div className="bg-slate-50 rounded-lg p-3">
-                  <div className="text-xs text-slate-500 mb-1">MACD（DIF / DEA / 柱狀圖）</div>
-                  <div className="text-base font-bold text-slate-800">
-                    {technical.latest.dif.toFixed(2)} / {technical.latest.dea.toFixed(2)} /{' '}
-                    <span className={technical.latest.hist >= 0 ? 'text-red-600' : 'text-green-600'}>{technical.latest.hist.toFixed(2)}</span>
-                  </div>
-                </div>
-              </div>
-              <TechnicalCharts series={technical.series} />
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200">
-                      <th className="text-left px-3 py-2 text-slate-600 font-medium">日期</th>
-                      <th className="text-center px-3 py-2 text-slate-600 font-medium">收盤</th>
-                      <th className="text-center px-3 py-2 text-slate-600 font-medium">成交量</th>
-                      <th className="text-center px-3 py-2 text-slate-600 font-medium">K</th>
-                      <th className="text-center px-3 py-2 text-slate-600 font-medium">D</th>
-                      <th className="text-center px-3 py-2 text-slate-600 font-medium">DIF</th>
-                      <th className="text-center px-3 py-2 text-slate-600 font-medium">MACD</th>
-                      <th className="text-center px-3 py-2 text-slate-600 font-medium">柱狀圖</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {[...technical.series].reverse().slice(0, 15).map(p => (
-                      <tr key={p.date} className="hover:bg-slate-50">
-                        <td className="px-3 py-2 text-slate-600 font-medium">{formatDate(p.date)}</td>
-                        <td className="px-3 py-2 text-center text-slate-800">{p.close.toFixed(2)}</td>
-                        <td className="px-3 py-2 text-center text-slate-600">{p.volume.toLocaleString()}</td>
-                        <td className="px-3 py-2 text-center text-slate-600">{p.k.toFixed(1)}</td>
-                        <td className="px-3 py-2 text-center text-slate-600">{p.d.toFixed(1)}</td>
-                        <td className="px-3 py-2 text-center text-slate-600">{p.dif.toFixed(2)}</td>
-                        <td className="px-3 py-2 text-center text-slate-600">{p.dea.toFixed(2)}</td>
-                        <td className={`px-3 py-2 text-center ${p.hist >= 0 ? 'text-red-600' : 'text-green-600'}`}>{p.hist.toFixed(2)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <p className="text-xs text-slate-400 mt-2">資料來源：FinMind TaiwanStockPrice</p>
-            </>
-          ) : (
-            <p className="text-xs text-slate-400 py-6 text-center">
-              {(technical as unknown as { error?: string })?.error || '尚無技術指標資料（需於後端設定 FinMind API Token）'}
-            </p>
-          )}
         </div>
       )}
     </div>

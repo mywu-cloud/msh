@@ -40,6 +40,12 @@
 - 回傳 HTML、檔數過少或日期異常的來源會略過並記錄原因；任一市場失敗時，GitHub Actions 的「Refresh Stock Prices」會顯示失敗。
 - `/api/prices` 回傳每檔最近一次有成交的價格與 `trade_date`；頁面上日期較舊的價格會標示日期。
 
+## 個股頁與 K 線
+
+- 兩個網址顯示同一個頁面：`/stock/2344/`（預先產生，不含 ETF）與 `/quote/?code=2344`（任何代號，供其他網站連結）。
+- `/api/kline/:code` 回傳近 3 年未還原日 K（FinMind `TaiwanStockPrice`），每檔整包存一筆 KV。交易日 17:30 後才重新抓取；來源失敗時沿用舊資料並標示 `stale`。程式：`backend/src/kline.ts`。
+- 週 K、月 K、均線、KD、MACD 都在前端計算（`frontend/src/lib/kline.ts`）。MACD 柱狀圖為 DIF − MACD，不乘 2。
+
 ## 大股東定義
 
 唯一定義在 `backend/src/holder-groups.ts`，前後端共用（1 張 = 1,000 股）：
