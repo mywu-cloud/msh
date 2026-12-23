@@ -8,7 +8,8 @@ export interface KlineResponse {
   official_from: string | null
   /** 分割、面額變更、減資的恢復買賣日；rows 中該日之前的價量已調整 */
   splits: Array<{ date: string; factor: number }>
-  stale: boolean
+  /** 歷史尚未匯入：rows 只有最近幾天，不足以畫圖或計算指標 */
+  pending?: boolean
   rows: KlineTuple[]
 }
 

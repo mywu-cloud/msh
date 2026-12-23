@@ -30,7 +30,7 @@ const signed = (v: number | null, unit = '') => (v == null ? '—' : (v > 0 ? '+
 export function PriceSection({ data, error, isLoading }: Props) {
   const [period, setPeriod] = useState<Period>('D')
   const [shown, setShown] = useState(PAGE)
-  const daily = useMemo(() => toBars(data?.rows || []), [data])
+  const daily = useMemo(() => toBars(data?.pending ? [] : data?.rows || []), [data])
   const points = useMemo(() => buildPoints(daily, period), [daily, period])
   const active = PERIODS.find(p => p.key === period)!
   const rows = points.slice(-shown).reverse()
@@ -93,7 +93,6 @@ export function PriceSection({ data, error, isLoading }: Props) {
             </button>
           )}
           <p className="text-xs text-slate-500 mt-3">
-            {data?.stale && <span className="font-medium text-alert">股價來源暫時無法更新，以下為 {slashDate(daily[daily.length - 1].date)} 前的資料。</span>}
             {!!data?.splits?.length && (
               <span>
                 {data.splits.map(s => slashDate(s.date)).join('、')} 有分割、面額變更或減資，之前的股價與成交量已依恢復買賣參考價調整，與當時成交價不同。
@@ -108,7 +107,7 @@ export function PriceSection({ data, error, isLoading }: Props) {
         </>
       ) : (
         <p className="text-sm text-slate-500 py-16 text-center">
-          {isLoading ? '股價載入中...' : error && /404/.test(String(error)) ? '查無這檔股票的股價資料' : '股價資料暫時無法取得，請稍後再試'}
+          {isLoading ? '股價載入中...' : data?.pending ? '這檔股票的股價歷史建檔中，請稍後再試' : error && /404/.test(String(error)) ? '查無這檔股票的股價資料' : '股價資料暫時無法取得，請稍後再試'}
         </p>
       )}
     </div>

@@ -16,7 +16,7 @@ id = "a8d8c56bfae84f1eba81658a06803d39"
 
 [vars]
 ENVIRONMENT = "production"
-# 個股 K 線的歷史來源：finmind = 官方開放資料開始累積之前的日子用 FinMind 補；none = 只用官方開放資料
+# 個股 K 線的歷史：finmind = 使用 FinMind 匯入的歷史（kline_history）；none = 只用官方開放資料
 KLINE_HISTORY = "finmind"
 
 [build]

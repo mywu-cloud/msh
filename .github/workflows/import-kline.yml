@@ -1,0 +1,36 @@
+name: Import Price History
+
+# 將股價歷史分批匯入資料庫，每次 300 檔。全部完成後，之後的執行只會補新上市的股票。
+# FinMind 額度（每小時 600 次）與網站及 finrev 的營收補檔（02:00）共用，所以避開 01:00～02:59。
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: '這次匯入幾檔'
+        required: false
+        default: '300'
+      before:
+        description: '重新匯入此日期（YYYYMMDD）之前匯入的股票；留空只匯入還沒有的'
+        required: false
+        default: ''
+  schedule:
+    - cron: '10 13-16,19-22 * * *'  # 台灣時間 21:10～00:10、03:10～06:10
+
+concurrency: import-kline
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npx --yes tsx@4 scripts/import-kline.ts
+        working-directory: backend
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+          LIMIT: ${{ github.event.inputs.limit || '300' }}
+          BEFORE: ${{ github.event.inputs.before }}
