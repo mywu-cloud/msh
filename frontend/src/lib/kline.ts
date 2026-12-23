@@ -4,8 +4,10 @@ export type KlineTuple = [string, number, number, number, number, number]
 
 export interface KlineResponse {
   stock_code: string
-  source: string
-  adjusted: boolean
+  /** 官方開放資料的起始日；之前的歷史來自 FinMind。尚未累積時為 null */
+  official_from: string | null
+  /** 分割、面額變更、減資的恢復買賣日；rows 中該日之前的價量已調整 */
+  splits: Array<{ date: string; factor: number }>
   stale: boolean
   rows: KlineTuple[]
 }
