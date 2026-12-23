@@ -446,3 +446,6 @@ tr:hover > .sticky-col { background-color: rgb(var(--slate-50)); }
 @media (max-width: 767px) {
   input[type="text"], input[type="search"], select { font-size: 16px; }
 }
+
+/* 嵌入其他網站（?embed=1）時只留內容 */
+html.embed body > header, html.embed body > footer, html.embed .back-link { display: none; }

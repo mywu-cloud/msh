@@ -43,6 +43,7 @@
 ## 個股頁與 K 線
 
 - 兩個網址顯示同一個頁面：`/stock/2344/`（預先產生，不含 ETF）與 `/quote/?code=2344`（任何代號，供其他網站連結）。
+- 嵌入用參數：`embed=1` 隱藏頁首、頁尾與返回連結；`theme=dark|light` 指定深淺色（不儲存）。法人籌碼網站以此在頁內開啟個股頁。
 - `/api/kline/:code` 回傳近 3 年日 K，`/api/technical/:code` 用同一份資料。兩個來源合併，同一天以官方為準：
   - **官方開放資料**（`backend/src/official-kline.ts`）：每日更新收盤價時，由證交所、櫃買中心 OpenAPI 取得並存入 D1 `official_kline`（自動建表）。OpenAPI 只有最新一天，所以從啟用日開始累積，漏掉的日子無法補抓。
   - **FinMind**：補官方累積之前的歷史，每檔一筆 KV。其授權聲明不含對外再散布；將 `wrangler.toml` 的 `KLINE_HISTORY` 改為 `none` 即完全停用。
