@@ -11,8 +11,11 @@ import {
   TPEX_SOURCES, TWSE_SOURCES, UPSERT_PRICES_SQL,
 } from "./prices";
 import type { MarketResult, PriceInfo } from "./prices";
-import { adjustSplits, klineStartDate, loadKline, mergeRows } from "./kline";
+import { adjustSplits, klineStartDate, mergeRows, taipeiDate, toTuples } from "./kline";
 import type { FinMindPriceRow, KlineTuple, PricedTuple, Split } from "./kline";
+import {
+  CREATE_HISTORY_SQL, isHistoryJson, parseHistory, PENDING_SQL, SAVE_HISTORY_SQL, SELECT_HISTORY_SQL, sortPending,
+} from "./kline-history";
 import { CREATE_SQL, fromRows, parseOfficial, SELECT_SQL, toPayload, TWSE_OPENAPI, UPSERT_SQL } from "./official-kline";
 import { markWeeksDirty, recentWeeks, reconcileWeeks, summaryColumns, weeklySource } from "./weekly-summary";
 
@@ -20,7 +23,7 @@ export interface Env {
   DB: D1Database;
   CACHE?: KVNamespace;
   FINMIND_TOKEN?: string;
-  /** "none" = 個股 K 線只用官方開放資料，不以 FinMind 補歷史 */
+  /** "none" = 個股 K 線只用官方開放資料，不使用 FinMind 匯入的歷史 */
   KLINE_HISTORY?: string;
 }
 
@@ -165,9 +168,9 @@ interface KlineRow { date: string; open: number; high: number; low: number; clos
 const FINMIND_API = "https://api.finmindtrade.com/api/v4/data";
 
 async function fetchFinMindPrice(code: string, token: string, startDate: string): Promise<FinMindPriceRow[]> {
-  const url = `${FINMIND_API}?dataset=TaiwanStockPrice&data_id=${code}&start_date=${startDate}&token=${encodeURIComponent(token)}`;
+  const url = `${FINMIND_API}?dataset=TaiwanStockPrice&data_id=${code}&start_date=${startDate}`;
   const res = await fetch(url, {
-    headers: { "User-Agent": "MSH-API/3.0" },
+    headers: { "User-Agent": "MSH-API/3.0", Authorization: `Bearer ${token}` },
     cf: { cacheTtl: 0, cacheEverything: false },
   });
   if (!res.ok) throw new Error(`FinMind HTTP ${res.status}`);
@@ -800,8 +803,25 @@ async function handleStockDetail(request: Request, env: Env, stockCode: string):
   }
 }
 
-// ─── 個股日 K（官方開放資料優先，FinMind 補歷史）───────────────────────────────
-interface Kline { rows: KlineTuple[]; splits: Split[]; officialFrom: string | null; stale: boolean }
+// ─── 個股日 K（D1：官方開放資料每日累積 ＋ FinMind 一次匯入的歷史）──────────────
+interface Kline { rows: KlineTuple[]; splits: Split[]; officialFrom: string | null; pending: boolean }
+
+const isMissingTable = (e: unknown) => /no such table/i.test(String(e));
+
+/** 歷史尚未匯入的股票，第一次查看時當場抓取並存檔；之後就只讀資料庫。 */
+async function loadHistory(env: Env, code: string, now: number): Promise<PricedTuple[]> {
+  try {
+    const row = await env.DB.prepare(SELECT_HISTORY_SQL).bind(code).first<{ rows: string }>();
+    if (row) return parseHistory(row.rows);
+  } catch (e) {
+    if (!isMissingTable(e)) throw e;
+    await env.DB.prepare(CREATE_HISTORY_SQL).run();
+  }
+  if (!env.FINMIND_TOKEN) throw new Error("FINMIND_TOKEN not configured");
+  const rows = toTuples(await fetchFinMindPrice(code, env.FINMIND_TOKEN, klineStartDate(now)));
+  await env.DB.prepare(SAVE_HISTORY_SQL).bind(code, JSON.stringify(rows), taipeiDate(now)).run();
+  return rows;
+}
 
 async function getKline(env: Env, code: string): Promise<Kline> {
   const now = Date.now();
@@ -810,23 +830,53 @@ async function getKline(env: Env, code: string): Promise<Kline> {
     const month = klineStartDate(now).replace(/-/g, "").slice(0, 6);
     const res = await env.DB.prepare(SELECT_SQL).bind(code, month).all<{ month: string; rows: string }>();
     official = fromRows(res.results || []);
-  } catch (e) { console.error("official kline read error:", e); } // 首次寫入前資料表尚未建立
+  } catch (e) { if (!isMissingTable(e)) throw e; }
 
   let history: PricedTuple[] = [];
-  let stale = false;
-  const token = env.FINMIND_TOKEN;
-  if (env.KLINE_HISTORY !== "none" && token) {
+  let pending = false;
+  if (env.KLINE_HISTORY !== "none") {
     try {
-      const r = await loadKline(code, env.CACHE, start => fetchFinMindPrice(code, token, start), now);
-      history = r.entry.rows;
-      stale = r.stale;
+      history = await loadHistory(env, code, now);
     } catch (e) {
       if (!official.length) throw e;
+      // 只有官方累積的幾天，不足以畫圖或計算指標
       console.error(`kline ${code}: history unavailable:`, e);
-      stale = true;
+      pending = true;
     }
   }
-  return { ...adjustSplits(mergeRows(history, official)), officialFrom: official[0]?.[0] ?? null, stale };
+  return { ...adjustSplits(mergeRows(history, official)), officialFrom: official[0]?.[0] ?? null, pending };
+}
+
+/** GET /api/kline-pending?limit=300&before=YYYYMMDD：供匯入程式查詢還缺哪些股票。 */
+async function handleKlinePending(request: Request, env: Env): Promise<Response> {
+  const q = new URL(request.url).searchParams;
+  const limit = Math.min(Math.max(parseInt(q.get("limit") || "300", 10) || 0, 0), 1000);
+  const before = /^\d{8}$/.test(q.get("before") || "") ? q.get("before")! : "";
+  const now = Date.now();
+  await env.DB.prepare(CREATE_HISTORY_SQL).run();
+  // 往前 40 天，涵蓋月初與長假
+  const month = taipeiDate(now - 40 * 86400000).slice(0, 6);
+  const res = await env.DB.prepare(PENDING_SQL).bind(month, before).all<{ stock_code: string; month: string; rows: string }>();
+  const codes = sortPending(res.results || []);
+  return jsonResponse({
+    pending: codes.length, start_date: klineStartDate(now),
+    db_mb: Math.round((res.meta?.size_after || 0) / 1048576), codes: codes.slice(0, limit),
+  });
+}
+
+/** POST /api/kline-history {stocks:{代號: rows JSON 字串}}，需附 X-Relay-Key。 */
+async function handleKlineHistory(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") return errorResponse("Method Not Allowed", 405);
+  const key = request.headers.get("X-Relay-Key") || "";
+  if (!env.FINMIND_TOKEN || key !== await relayKey(env.FINMIND_TOKEN)) return errorResponse("Invalid relay key", 401);
+  const { stocks } = await request.json() as { stocks?: Record<string, unknown> };
+  const entries = Object.entries(stocks || {});
+  const bad = entries.filter(([code, rows]) => !/^[0-9A-Z]{4,8}$/.test(code) || !isHistoryJson(rows)).map(([code]) => code);
+  if (!entries.length || entries.length > 20 || bad.length) return errorResponse(`Invalid stocks: ${bad.join(",") || entries.length}`);
+  const date = taipeiDate(Date.now());
+  const stmt = env.DB.prepare(SAVE_HISTORY_SQL);
+  await env.DB.batch(entries.map(([code, rows]) => stmt.bind(code, rows as string, date)));
+  return jsonResponse({ saved: entries.length });
 }
 
 /** 將當日官方行情寫入 official_kline；失敗不影響收盤價更新，原因會列在回應中。 */
@@ -858,7 +908,9 @@ async function handleTechnical(env: Env, stockCode: string): Promise<Response> {
   const cached = env.CACHE ? await env.CACHE.get(cacheKey) : null;
   if (cached) return new Response(cached, { headers: { ...CORS_HEADERS, "X-Cache": "HIT" } });
   try {
-    const rows = (await getKline(env, code)).rows
+    const kline = await getKline(env, code);
+    if (kline.pending) return errorResponse("Price history pending", 503);
+    const rows = kline.rows
       .map(([date, open, high, low, close, volume]): KlineRow => ({ date, open, high, low, close, volume }));
     if (rows.length < 2) return errorResponse("Insufficient K-line data", 404);
     const kd = calcKD(rows);
@@ -882,9 +934,9 @@ async function handleKline(env: Env, stockCode: string): Promise<Response> {
   if (!/^[0-9A-Z]{4,8}$/i.test(stockCode)) return errorResponse("Invalid stock code");
   const code = stockCode.toUpperCase();
   try {
-    const { rows, splits, officialFrom, stale } = await getKline(env, code);
+    const { rows, splits, officialFrom, pending } = await getKline(env, code);
     if (!rows.length) return errorResponse("No price data for this stock code", 404);
-    return jsonResponse({ stock_code: code, official_from: officialFrom, splits, stale, rows });
+    return new Response(JSON.stringify({ stock_code: code, official_from: officialFrom, splits, pending, rows }), { headers: CORS_HEADERS });
   } catch (err) {
     console.error("handleKline error:", err);
     return errorResponse("Price source unavailable", 502);
@@ -1331,6 +1383,8 @@ export default {
     if (techMatch) return handleTechnical(env, techMatch[1]);
     const klineMatch = path.match(/^\/api\/kline\/([A-Z0-9]+)$/i);
     if (klineMatch) return handleKline(env, klineMatch[1]);
+    if (path === "/api/kline-pending") return handleKlinePending(request, env);
+    if (path === "/api/kline-history") return handleKlineHistory(request, env);
   if (path === "/api/all-stocks" || path === "/api/all-stocks/") return handleAllStocks(env);
   if (path === "/api/upsert-stock" || path === "/api/upsert-stock/") return handleUpsertStock(request, env);
     if (path === "/api/fix-dates" || path === "/api/fix-dates/") return handleFixDates(request, env);
