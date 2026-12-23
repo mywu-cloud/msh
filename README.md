@@ -44,6 +44,8 @@
 
 - 兩個網址顯示同一個頁面：`/stock/2344/`（預先產生，不含 ETF）與 `/quote/?code=2344`（任何代號，供其他網站連結）。
 - 嵌入用參數：`embed=1` 隱藏頁首、頁尾與返回連結；`theme=dark|light` 指定深淺色（不儲存）。法人籌碼網站以此在頁內開啟個股頁。
+- 頁面分「股價走勢」與「大股東籌碼」兩個頁籤：`/stock/` 先顯示籌碼，`/quote/` 先顯示股價；切換後本次瀏覽會記住。
+- **其他網站要在頁內開啟個股頁**：載入 `https://majorsh.pages.dev/quote-viewer.js`，並在連結加上 `data-quote="代號"`，用法見檔案開頭（`frontend/public/quote-viewer.js`，月營收、EPS 排行、ETF 持股共用，修改時會同時影響這些網站）。
 - `/api/kline/:code` 回傳近 3 年日 K，`/api/technical/:code` 用同一份資料。兩個來源合併，同一天以官方為準：
   - **官方開放資料**（`backend/src/official-kline.ts`）：每日更新收盤價時，由證交所、櫃買中心 OpenAPI 取得並存入 D1 `official_kline`（自動建表）。OpenAPI 只有最新一天，所以從啟用日開始累積，漏掉的日子無法補抓。
   - **FinMind**：補官方累積之前的歷史，每檔一筆 KV。其授權聲明不含對外再散布；將 `wrangler.toml` 的 `KLINE_HISTORY` 改為 `none` 即完全停用。
