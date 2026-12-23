@@ -150,7 +150,7 @@ export async function relayKey(secret: string): Promise<string> {
 /** 正常上市約 1,300 檔以上、上櫃約 1,000 檔；過少視為來源異常，避免用殘缺資料覆蓋。 */
 export const MIN_ROWS = { twse: 800, tpex: 500 } as const;
 
-async function fetchBody(url: string): Promise<string> {
+export async function fetchBody(url: string): Promise<string> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {

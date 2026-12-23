@@ -7,18 +7,21 @@
 import { bigHolderRatio, megaHolderRatio, ratioChange, round2, summarizeWeek, TOTAL_BRACKET } from "./holder-groups";
 import type { BigHolderSqlRow, BracketLike } from "./holder-groups";
 import {
-  DELETE_UNQUOTED_SQL, LATEST_PRICES_SQL, loadMarketPrices, loadRelayedTpex, MIN_ROWS, relayKey, retentionCutoff,
+  DELETE_UNQUOTED_SQL, fetchBody, LATEST_PRICES_SQL, loadMarketPrices, loadRelayedTpex, MIN_ROWS, relayKey, retentionCutoff,
   TPEX_SOURCES, TWSE_SOURCES, UPSERT_PRICES_SQL,
 } from "./prices";
 import type { MarketResult, PriceInfo } from "./prices";
-import { loadKline } from "./kline";
-import type { FinMindPriceRow } from "./kline";
+import { adjustSplits, klineStartDate, loadKline, mergeRows } from "./kline";
+import type { FinMindPriceRow, KlineTuple, PricedTuple, Split } from "./kline";
+import { CREATE_SQL, fromRows, parseOfficial, SELECT_SQL, toPayload, TWSE_OPENAPI, UPSERT_SQL } from "./official-kline";
 import { markWeeksDirty, recentWeeks, reconcileWeeks, summaryColumns, weeklySource } from "./weekly-summary";
 
 export interface Env {
   DB: D1Database;
   CACHE?: KVNamespace;
   FINMIND_TOKEN?: string;
+  /** "none" = 個股 K 線只用官方開放資料，不以 FinMind 補歷史 */
+  KLINE_HISTORY?: string;
 }
 
 const CORS_HEADERS = {
@@ -174,30 +177,6 @@ async function fetchFinMindPrice(code: string, token: string, startDate: string)
   };
   if (json.status !== 200 || !Array.isArray(json.data)) throw new Error(`FinMind error: ${json.msg || "unknown"}`);
   return json.data;
-}
-
-async function fetchFinMindKline(code: string, token: string, startDate: string): Promise<KlineRow[]> {
-  return (await fetchFinMindPrice(code, token, startDate))
-    .map(d => ({ date: d.date.replace(/-/g, ""), open: d.open, high: d.max, low: d.min, close: d.close, volume: d.Trading_Volume }))
-    .filter(d => d.close > 0)
-    .sort((a, b) => a.date.localeCompare(b.date));
-}
-
-async function initKlineDb(env: Env): Promise<void> {
-  try {
-    await env.DB.prepare(`
-      CREATE TABLE IF NOT EXISTS stock_kline (
-        stock_code TEXT NOT NULL,
-        trade_date TEXT NOT NULL,
-        open REAL, high REAL, low REAL, close REAL, volume INTEGER,
-        updated_at TEXT DEFAULT (datetime('now')),
-        PRIMARY KEY (stock_code, trade_date)
-      )
-    `).run();
-    await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_kline_code_date ON stock_kline(stock_code, trade_date)`).run();
-  } catch (e) {
-    console.error("initKlineDb error:", e);
-  }
 }
 
 // KD (Stochastic Oscillator), classic 9,3,3 with K0=D0=50
@@ -821,102 +800,91 @@ async function handleStockDetail(request: Request, env: Env, stockCode: string):
   }
 }
 
-// ─── handleTechnical (FinMind: daily volume / KD / MACD) ────────────────────
-async function handleTechnical(request: Request, env: Env, stockCode: string): Promise<Response> {
-  if (!stockCode || !/^[0-9A-Z]{4,8}$/i.test(stockCode)) return errorResponse("Invalid stock code");
+// ─── 個股日 K（官方開放資料優先，FinMind 補歷史）───────────────────────────────
+interface Kline { rows: KlineTuple[]; splits: Split[]; officialFrom: string | null; stale: boolean }
+
+async function getKline(env: Env, code: string): Promise<Kline> {
+  const now = Date.now();
+  let official: PricedTuple[] = [];
+  try {
+    const month = klineStartDate(now).replace(/-/g, "").slice(0, 6);
+    const res = await env.DB.prepare(SELECT_SQL).bind(code, month).all<{ month: string; rows: string }>();
+    official = fromRows(res.results || []);
+  } catch (e) { console.error("official kline read error:", e); } // 首次寫入前資料表尚未建立
+
+  let history: PricedTuple[] = [];
+  let stale = false;
+  const token = env.FINMIND_TOKEN;
+  if (env.KLINE_HISTORY !== "none" && token) {
+    try {
+      const r = await loadKline(code, env.CACHE, start => fetchFinMindPrice(code, token, start), now);
+      history = r.entry.rows;
+      stale = r.stale;
+    } catch (e) {
+      if (!official.length) throw e;
+      console.error(`kline ${code}: history unavailable:`, e);
+      stale = true;
+    }
+  }
+  return { ...adjustSplits(mergeRows(history, official)), officialFrom: official[0]?.[0] ?? null, stale };
+}
+
+/** 將當日官方行情寫入 official_kline；失敗不影響收盤價更新，原因會列在回應中。 */
+async function saveOfficialKline(env: Env, relayedTpex: string, today: string): Promise<Record<string, string>> {
+  const report: Record<string, string> = {};
+  const save = async (market: "twse" | "tpex", getBody: () => Promise<string>) => {
+    try {
+      const day = parseOfficial(market, await getBody(), MIN_ROWS[market], today);
+      const { payload, month } = toPayload(day);
+      const res = await env.DB.prepare(UPSERT_SQL).bind(payload, month).run();
+      report[market] = `ok ${day.date} ${day.quotes.size} 檔（異動 ${res.meta?.changes || 0}）`;
+    } catch (e) {
+      report[market] = `error ${e instanceof Error ? e.message : String(e)}`;
+      console.error(`official kline ${market}:`, e);
+    }
+  };
+  await env.DB.prepare(CREATE_SQL).run();
+  await save("twse", () => fetchBody(TWSE_OPENAPI));
+  // 櫃買中心拒絕 Worker 連線，只能使用 GitHub Actions 轉交的資料
+  if (relayedTpex) await save("tpex", async () => relayedTpex);
+  return report;
+}
+
+// ─── handleTechnical（近 30 日成交量 / KD / MACD，供「技術指標共振」使用）────────
+async function handleTechnical(env: Env, stockCode: string): Promise<Response> {
+  if (!/^[0-9A-Z]{4,8}$/i.test(stockCode)) return errorResponse("Invalid stock code");
   const code = stockCode.toUpperCase();
-  const cacheKey = `technical:v2:${code}`;
+  const cacheKey = `technical:v3:${code}`;
   const cached = env.CACHE ? await env.CACHE.get(cacheKey) : null;
   if (cached) return new Response(cached, { headers: { ...CORS_HEADERS, "X-Cache": "HIT" } });
-
-  if (!env.FINMIND_TOKEN) {
-    return errorResponse("FINMIND_TOKEN not configured on this Worker (set via: wrangler secret put FINMIND_TOKEN)", 501);
-  }
-
   try {
-    await initKlineDb(env);
-
-    const latestRow = await env.DB.prepare(
-      "SELECT MAX(trade_date) as d FROM stock_kline WHERE stock_code = ?"
-    ).bind(code).first() as { d: string | null } | null;
-    const latestCached = latestRow?.d || "";
-
-    const now = new Date();
-    const twNow = new Date(now.getTime() + 8 * 3600000);
-    const todayTW = twNow.toISOString().slice(0, 10).replace(/-/g, "");
-
-    // Only hit FinMind once per day per stock (free-tier friendly); otherwise serve from D1
-    if (!latestCached || latestCached < todayTW) {
-      let startDate: string;
-      if (latestCached) {
-        const y = latestCached.slice(0, 4), m = latestCached.slice(4, 6), d = latestCached.slice(6, 8);
-        startDate = new Date(new Date(`${y}-${m}-${d}`).getTime() - 5 * 86400000).toISOString().slice(0, 10);
-      } else {
-        // Need ~200 calendar days of history so EMA26/DEA9 have stabilized
-        startDate = new Date(twNow.getTime() - 200 * 86400000).toISOString().slice(0, 10);
-      }
-      try {
-        const klineRows = await fetchFinMindKline(code, env.FINMIND_TOKEN, startDate);
-        if (klineRows.length > 0) {
-          const stmts = klineRows.map(r => env.DB.prepare(
-            "INSERT OR REPLACE INTO stock_kline (stock_code, trade_date, open, high, low, close, volume, updated_at) VALUES (?,?,?,?,?,?,?,datetime('now'))"
-          ).bind(code, r.date, r.open, r.high, r.low, r.close, r.volume));
-          for (let i = 0; i < stmts.length; i += 90) await env.DB.batch(stmts.slice(i, i + 90));
-        }
-      } catch (e) {
-        console.error("FinMind fetch error:", e);
-        // fall through and serve whatever is already cached in D1
-      }
-    }
-
-    const histResult = await env.DB.prepare(
-      "SELECT trade_date as date, open, high, low, close, volume FROM stock_kline WHERE stock_code = ? ORDER BY trade_date ASC"
-    ).bind(code).all();
-    const rows = (histResult.results || []) as unknown as KlineRow[];
-    if (rows.length < 2) return errorResponse("Insufficient K-line data from FinMind (check token / free-tier quota / stock code)", 404);
-
+    const rows = (await getKline(env, code)).rows
+      .map(([date, open, high, low, close, volume]): KlineRow => ({ date, open, high, low, close, volume }));
+    if (rows.length < 2) return errorResponse("Insufficient K-line data", 404);
     const kd = calcKD(rows);
     const macd = calcMACD(rows);
-    const N = 30; // return recent 30 trading days for charting
-    const start = Math.max(0, rows.length - N);
-    const series = rows.slice(start).map((r, idx) => {
-      const i = start + idx;
-      return {
-        date: r.date,
-        close: r.close,
-        volume: r.volume,
-        k: Math.round(kd[i].k * 100) / 100,
-        d: Math.round(kd[i].d * 100) / 100,
-        dif: Math.round(macd[i].dif * 100) / 100,
-        dea: Math.round(macd[i].dea * 100) / 100,
-        hist: Math.round(macd[i].hist * 100) / 100,
-      };
-    });
-    const latest = series[series.length - 1];
-
-    const responseData = { stock_code: code, source: "finmind", latest, series };
-    const responseText = JSON.stringify(responseData);
+    const series = rows.map((r, i) => ({
+      date: r.date, close: r.close, volume: r.volume,
+      k: round2(kd[i].k), d: round2(kd[i].d),
+      dif: round2(macd[i].dif), dea: round2(macd[i].dea), hist: round2(macd[i].hist),
+    })).slice(-30);
+    const responseText = JSON.stringify({ stock_code: code, latest: series[series.length - 1], series });
     if (env.CACHE) await env.CACHE.put(cacheKey, responseText, { expirationTtl: 3600 * 4 });
     return new Response(responseText, { headers: CORS_HEADERS });
   } catch (err) {
     console.error("handleTechnical error:", err);
-    return errorResponse("Technical indicator query failed: " + String(err), 500);
+    return errorResponse("Price source unavailable", 502);
   }
 }
 
-// ─── handleKline (FinMind: 個股頁的 K 線與股價表) ───────────────────────────
+// ─── handleKline（個股頁的 K 線與股價表）─────────────────────────────────────
 async function handleKline(env: Env, stockCode: string): Promise<Response> {
   if (!/^[0-9A-Z]{4,8}$/i.test(stockCode)) return errorResponse("Invalid stock code");
   const code = stockCode.toUpperCase();
-  const token = env.FINMIND_TOKEN;
-  if (!token) return errorResponse("FINMIND_TOKEN not configured on this Worker", 501);
   try {
-    const { entry, cache, stale } = await loadKline(code, env.CACHE, start => fetchFinMindPrice(code, token, start), Date.now());
-    if (!entry.rows.length) return errorResponse("No price data for this stock code", 404);
-    return new Response(
-      JSON.stringify({ stock_code: code, source: "finmind", adjusted: false, stale, rows: entry.rows }),
-      { headers: { ...CORS_HEADERS, "X-Cache": cache } },
-    );
+    const { rows, splits, officialFrom, stale } = await getKline(env, code);
+    if (!rows.length) return errorResponse("No price data for this stock code", 404);
+    return jsonResponse({ stock_code: code, official_from: officialFrom, splits, stale, rows });
   } catch (err) {
     console.error("handleKline error:", err);
     return errorResponse("Price source unavailable", 502);
@@ -1132,7 +1100,7 @@ async function initPricesDb(env: Env): Promise<void> {
 
 // ─── handleFetchAndSavePrices ────────────────────────────────────────────────
 interface MarketSaveReport { ok: boolean; trade_date: string | null; source: string | null; count: number; changed: number; errors: string[] }
-interface PriceSaveReport { success: boolean; message: string; trade_date?: string; changed: number; markets: Record<"twse" | "tpex", MarketSaveReport> }
+interface PriceSaveReport { success: boolean; message: string; trade_date?: string; changed: number; markets: Record<"twse" | "tpex", MarketSaveReport>; kline: Record<string, string> }
 
 function todayInTaipei(): string {
   return new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10).replace(/-/g, "");
@@ -1195,7 +1163,8 @@ async function handleFetchAndSavePrices(env: Env, relayedTpex = ""): Promise<Pri
   const message = `${describe("上市", markets.twse)}，${describe("上櫃", markets.tpex)}`;
   const success = markets.twse.ok && markets.tpex.ok;
   if (success) console.log("prices:", message); else console.error("prices:", message);
-  return { success, message, trade_date: newest, changed, markets };
+  const kline = await saveOfficialKline(env, relayedTpex, today).catch(e => ({ error: String(e) }));
+  return { success, message, trade_date: newest, changed, markets, kline };
 }
 
 // ─── handleGetPrices ─────────────────────────────────────────────────────────
@@ -1359,7 +1328,7 @@ export default {
   const stockMatch = path.match(/^\/api\/stock\/([A-Z0-9]+)$/i);
   if (stockMatch) return handleStockDetail(request, env, stockMatch[1]);
     const techMatch = path.match(/^\/api\/technical\/([A-Z0-9]+)$/i);
-    if (techMatch) return handleTechnical(request, env, techMatch[1]);
+    if (techMatch) return handleTechnical(env, techMatch[1]);
     const klineMatch = path.match(/^\/api\/kline\/([A-Z0-9]+)$/i);
     if (klineMatch) return handleKline(env, klineMatch[1]);
   if (path === "/api/all-stocks" || path === "/api/all-stocks/") return handleAllStocks(env);
@@ -1377,8 +1346,8 @@ export default {
           "GET /api/top-changes?type=increase|decrease&market=twse|tpex|etf|all&limit=20",
           "GET /api/search?q=keyword",
           "GET /api/stats",
-          "GET /api/technical/:stockCode (daily volume + KD + MACD, requires FINMIND_TOKEN)",
-          "GET /api/kline/:stockCode (近 3 年日 K：[日期, 開, 高, 低, 收, 成交股數]，未還原，需 FINMIND_TOKEN)",
+          "GET /api/technical/:stockCode (近 30 日成交量、KD、MACD)",
+          "GET /api/kline/:stockCode (近 3 年日 K：[日期, 開, 高, 低, 收, 成交股數]，已調整分割與減資，未還原除權息)",
           "GET /api/industries?market=twse|tpex",
       "GET /api/concepts?market=twse|tpex (概念股標籤與 stock_code 對應清單)",
       "POST /api/admin/concepts {stock_code, concepts:[]} (覆寫該股票的概念標籤)",

@@ -43,7 +43,11 @@
 ## 個股頁與 K 線
 
 - 兩個網址顯示同一個頁面：`/stock/2344/`（預先產生，不含 ETF）與 `/quote/?code=2344`（任何代號，供其他網站連結）。
-- `/api/kline/:code` 回傳近 3 年未還原日 K（FinMind `TaiwanStockPrice`），每檔整包存一筆 KV。交易日 17:30 後才重新抓取；來源失敗時沿用舊資料並標示 `stale`。程式：`backend/src/kline.ts`。
+- `/api/kline/:code` 回傳近 3 年日 K，`/api/technical/:code` 用同一份資料。兩個來源合併，同一天以官方為準：
+  - **官方開放資料**（`backend/src/official-kline.ts`）：每日更新收盤價時，由證交所、櫃買中心 OpenAPI 取得並存入 D1 `official_kline`（自動建表）。OpenAPI 只有最新一天，所以從啟用日開始累積，漏掉的日子無法補抓。
+  - **FinMind**：補官方累積之前的歷史，每檔一筆 KV。其授權聲明不含對外再散布；將 `wrangler.toml` 的 `KLINE_HISTORY` 改為 `none` 即完全停用。
+- **不要改抓證交所網站的歷史查詢**：網站使用條款禁止以程式擷取與未經同意的散布，只有政府資料開放平臺授權的資料例外。
+- 分割、面額變更、減資會自動調整之前的價量：條件是停止買賣 2 個平日以上，且恢復買賣參考價（收盤 − 漲跌）與前收盤相差超過 12%。除權息不還原。
 - 週 K、月 K、均線、KD、MACD 都在前端計算（`frontend/src/lib/kline.ts`）。MACD 柱狀圖為 DIF − MACD，不乘 2。
 
 ## 大股東定義

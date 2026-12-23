@@ -94,8 +94,16 @@ export function PriceSection({ data, error, isLoading }: Props) {
           )}
           <p className="text-xs text-slate-500 mt-3">
             {data?.stale && <span className="font-medium text-alert">股價來源暫時無法更新，以下為 {slashDate(daily[daily.length - 1].date)} 前的資料。</span>}
-            股價未還原，除權息或分割日的跳空會影響均線、KD 與 MACD。週、月最後一根為進行中的週期。
-            資料來源：臺灣證券交易所、櫃買中心（經 FinMind）。僅供參考，不構成投資建議。
+            {!!data?.splits?.length && (
+              <span>
+                {data.splits.map(s => slashDate(s.date)).join('、')} 有分割、面額變更或減資，之前的股價與成交量已依恢復買賣參考價調整，與當時成交價不同。
+              </span>
+            )}
+            除權息未還原，當天的跳空會影響均線、KD 與 MACD。週、月最後一根為進行中的週期。
+            {data?.official_from
+              ? `資料來源：臺灣證券交易所、櫃買中心開放資料（${slashDate(data.official_from)} 起）${daily[0].date < data.official_from ? '，之前的歷史經 FinMind 取得' : ''}。`
+              : '資料來源：臺灣證券交易所、櫃買中心（經 FinMind）。'}
+            僅供參考，不構成投資建議。
           </p>
         </>
       ) : (
