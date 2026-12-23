@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { isStale, latestPriceDate, priceOf } from './price'
+import { isStale, latestPriceDate, priceOf, shortDate } from './price'
 
 const p = (trade_date: string, close = 10) => ({ close, change: 0, change_pct: 0, trade_date })
 
@@ -20,4 +20,8 @@ test('priceMap 優先，沒有才用列上的價格', () => {
   assert.equal(priceOf({ stock_code: '1', price: p('20261221', 5) }, { '1': p('20261222', 6) })?.close, 6)
   assert.equal(priceOf({ stock_code: '1', price: p('20261221', 5) }, {})?.close, 5)
   assert.equal(priceOf({ stock_code: '1' }, {}), null)
+})
+
+test('日期縮寫：兩種格式都轉成 MM/DD', () => {
+  assert.deepEqual(['20261218', '2026-12-04', ''].map(shortDate), ['12/18', '12/04', ''])
 })

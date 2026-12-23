@@ -11,6 +11,7 @@ import {
   LineChart,
   Line,
 } from 'recharts'
+import { shortDate } from '@/lib/price'
 import { useChartColors } from '@/lib/theme'
 import { summarizeWeek, TOTAL_BRACKET } from '@holder-groups'
 
@@ -78,7 +79,7 @@ export function HolderHeatmap({ data, stockCode, stockName }: Props) {
     .map(week => {
       const g = summarizeWeek(week.brackets)
       return {
-        date: week.date.slice(5),
+        date: shortDate(week.date),
         fullDate: week.date,
         大股東: g.big,
         中實戶: g.upper,

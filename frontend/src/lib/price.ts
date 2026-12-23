@@ -30,6 +30,8 @@ export function isStale(price: PriceInfo | null | undefined, listDate: string): 
   return !!price?.trade_date && !!listDate && price.trade_date < listDate
 }
 
+/** YYYYMMDD 或 YYYY-MM-DD 轉 MM/DD；其他格式回傳空字串。 */
 export function shortDate(d: string): string {
-  return d.length === 8 ? d.slice(4, 6) + '/' + d.slice(6, 8) : ''
+  const s = d.replace(/-/g, '')
+  return s.length === 8 ? s.slice(4, 6) + '/' + s.slice(6, 8) : ''
 }
