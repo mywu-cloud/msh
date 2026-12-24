@@ -29,6 +29,16 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           FINMIND_TOKEN_VALUE: ${{ secrets.FINMIND_TOKEN }}
+      # 網頁上儲存選股、上傳 CSV 用的管理金鑰（GitHub Secret：ADMIN_KEY，至少 16 個字元）
+      - name: Set ADMIN_KEY secret
+        working-directory: backend
+        run: |
+          if [ -z "$ADMIN_KEY_VALUE" ]; then echo "::warning::未設定 ADMIN_KEY，網頁上的寫入功能會停用"; exit 0; fi
+          printf '%s' "$ADMIN_KEY_VALUE" | npx wrangler secret put ADMIN_KEY
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ADMIN_KEY_VALUE: ${{ secrets.ADMIN_KEY }}
       - name: Deploy to Cloudflare Workers
         working-directory: backend
         run: npx wrangler deploy

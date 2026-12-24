@@ -36,11 +36,11 @@ jobs:
         env:
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
         run: |
-          args=(-X POST)
-          if [ -s tpex.json ] && [ -n "$FINMIND_TOKEN" ]; then
-            # 用既有的共用密鑰衍生上傳金鑰，不傳送密鑰本身
-            key=$(printf 'msh-price-relay:%s' "$FINMIND_TOKEN" | sha256sum | cut -d' ' -f1)
-            args+=(-H "X-Relay-Key: $key" -H "Content-Type: application/json" --data-binary @tpex.json)
+          # 用既有的共用密鑰衍生寫入金鑰，不傳送密鑰本身
+          key=$(printf 'msh-price-relay:%s' "$FINMIND_TOKEN" | sha256sum | cut -d' ' -f1)
+          args=(-X POST -H "X-Relay-Key: $key")
+          if [ -s tpex.json ]; then
+            args+=(-H "Content-Type: application/json" --data-binary @tpex.json)
             echo "Relaying TPEX quotes"
           fi
           response=$(curl -s --max-time 180 -w "\n%{http_code}" "${args[@]}" https://msh-api.tw-mywu.workers.dev/api/refresh-prices)

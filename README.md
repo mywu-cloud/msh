@@ -26,6 +26,17 @@
 - 調整 `holder-groups.ts` 的分級範圍時，除了升級快取 key，也要把 `SUMMARY_VERSION` 加 1。
 - 尚未執行 `migrations/0002_weekly_holder_summary.sql` 時會自動退回直接加總，結果相同但較慢。
 
+## 寫入 API 的驗證
+
+讀取（GET）公開；所有 POST 都需要金鑰，由 `backend/src/index.ts` 的路由統一檢查（`backend/src/auth.ts`），新增寫入 API 時不需另外處理。
+
+| 呼叫者 | 標頭 | 金鑰 |
+|---|---|---|
+| GitHub Actions | `X-Relay-Key` | 由 `FINMIND_TOKEN` 衍生，自動產生 |
+| 網頁（儲存本週選股、`/upload`） | `X-Admin-Key` | `ADMIN_KEY`：自訂至少 16 個英數字元，設在 GitHub Secrets，部署時寫入 Worker。更換後需重新部署 |
+
+- 股權分散表以整週為單位寫入：刪除與寫入在同一個交易，失敗時原資料不變。日期以檔案內容為準，與指定日期不符、筆數明顯過少時拒絕（`backend/src/tdcc-upload.ts`）。
+
 ## 收盤價來源
 
 程式：`backend/src/prices.ts`。**交易日期一律取自來源資料，不用「今天」推測**；上市、上櫃各自存檔，一邊失敗不影響另一邊。

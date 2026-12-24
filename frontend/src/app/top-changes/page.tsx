@@ -1,5 +1,6 @@
 'use client'
 
+import { adminPost } from '@/lib/admin'
 import { useState, useEffect, useRef } from 'react'
 import useSWR from 'swr'
 import Link from 'next/link'
@@ -391,14 +392,14 @@ function ScreenerWithSave({ market }: { market: Market }) {
           latest_change: r.latest_change, close_price: (priceMap[r.stock_code] || r.price)?.close, change_pct: (priceMap[r.stock_code] || r.price)?.change_pct
         }))
       }
-      const res = await fetch(`${API_BASE}/api/screener-snapshot`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+      const res = await adminPost(`${API_BASE}/api/screener-snapshot`, {
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
       })
       const result = await res.json() as { success?: boolean; message?: string; error?: string }
       if (result.success) { setSaveStatus('saved'); setSaveMsg(result.message || '儲存成功') }
       else { setSaveStatus('error'); setSaveMsg(result.error || '儲存失敗') }
     } catch(e) {
-      setSaveStatus('error'); setSaveMsg('網路錯誤')
+      setSaveStatus('error'); setSaveMsg(e instanceof Error && e.message === '已取消' ? '已取消儲存' : '網路錯誤')
     }
     setTimeout(() => setSaveStatus('idle'), 3000)
   }

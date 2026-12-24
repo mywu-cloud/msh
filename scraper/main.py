@@ -5,7 +5,10 @@ TDCC CSV -> POST to Worker /api/upload-csv (fast D1 write)
 """
 
 import os
+import re
+import sys
 import json
+import hashlib
 import time
 import logging
 import zipfile
@@ -30,6 +33,9 @@ TDCC_QUERY_URL = "https://www.tdcc.com.tw/portal/zh/smWeb/qryStock"
 TWSE_API_BASE = "https://openapi.twse.com.tw/v1"
 TPEX_API_BASE = "https://www.tpex.org.tw/openapi/v1"
 WORKER_UPLOAD_URL = "https://msh-api.tw-mywu.workers.dev/api/upload-csv"
+
+# 寫入金鑰由共用密鑰衍生，不傳送密鑰本身（backend/src/auth.ts）
+RELAY_KEY = hashlib.sha256(f"msh-price-relay:{os.environ.get('FINMIND_TOKEN', '')}".encode()).hexdigest()
 
 CF_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
 CF_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "")
@@ -116,7 +122,13 @@ class WorkerUploader:
                 return False
             log.info(f"上傳 {len(csv_text)} 字元到 Worker, date={date_str}")
             files = {'file': (filename, csv_text.encode('utf-8'), 'text/csv')}
-            resp = requests.post(WORKER_UPLOAD_URL, files=files, data={'date': date_str}, timeout=300)
+            for attempt in range(3):
+                resp = requests.post(WORKER_UPLOAD_URL, files=files, data={'date': date_str},
+                                     headers={'X-Relay-Key': RELAY_KEY}, timeout=300)
+                if resp.status_code < 500:
+                    break
+                log.warning(f"Worker HTTP {resp.status_code}，重試 {attempt + 1}/3")
+                time.sleep(20)
             if resp.status_code != 200:
                 log.error(f"Worker HTTP {resp.status_code}: {resp.text[:300]}")
                 return False
@@ -220,6 +232,10 @@ def main():
         csv_bytes = tdcc.download_csv_raw(date_str)
         if not csv_bytes:
             continue
+        # 開放資料只有最新一週。日期以檔案內容為準；人工指定時才用來核對，不符則由 Worker 拒絕
+        found = re.search(rb"^(\d{8}),", csv_bytes, re.M)
+        if found and not env_dates:
+            date_str = found.group(1).decode()
         ok = uploader.upload_csv(csv_bytes, date_str, f"TDCC_{date_str}.csv")
         if ok:
             success_dates.append(date_str)
@@ -250,7 +266,9 @@ def main():
     log.info("\n" + "=" * 60)
     log.info("MSH 爬蟲執行完成")
     log.info("=" * 60)
+    # 有任何一週沒寫入就讓工作顯示失敗，才會收到通知
+    return 0 if len(success_dates) == len(target_dates) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
