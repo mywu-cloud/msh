@@ -142,6 +142,8 @@
 
 兩版的分數、持股比與累計變動都不可互相比較。歷史頁一次只顯示一個版本；重存快照只會取代同日期、同市場、同版本的資料。
 
+每週六股權分散表上傳成功後，`main.yml` 的 `snapshot` 工作會執行 `frontend/scripts/save-screener.ts`，以預設篩選自動儲存上市、上櫃各前 20 檔。篩選與排名和網頁共用 `frontend/src/lib/screener.ts`。同一週已有快照時略過，不覆蓋手動儲存的名單；要改存其他篩選結果，仍可在網頁上重新儲存。
+
 `score_version` 欄位由 `backend/migrations/0001_screener_snapshots_score_version.sql` 新增，**必須在部署新版 Worker 之前執行**。
 
 ### 技術指標共振加分（選用，`calcTechnicalBonus`）

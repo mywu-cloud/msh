@@ -7,6 +7,7 @@ import Link from 'next/link'
 import { TrendingUp, TrendingDown, AlertTriangle, Target, Flame, Users, Star, Download, Save, History, Zap } from 'lucide-react'
 import clsx from 'clsx'
 import { getSignals, isCandidate, isSustainedBuying, recentTotal, scoreStock, SCORE_VERSION } from '@/lib/scoring'
+import { buildSnapshot, filterPool, scorePool, shouldInclude, topRows } from '@/lib/screener'
 import type { SignalTone } from '@/lib/scoring'
 import { HEATMAP_RECENT_WEEKS, heatClass, heatmapRows, heatText } from '@/lib/heatmap'
 import type { HeatmapSort } from '@/lib/heatmap'
@@ -164,22 +165,6 @@ function isEtf(code: string): boolean {
   return /^0[0-9]/.test(code)
 }
 
-// 篩選邏輯：排除無產業別、ETF、存託憑證、創新板股票、已下市、特別股。
-// 特別股/權證以證券代碼格式（4位數字+英文字母）判斷；創新板股票除產業別欄位外，另以名稱結尾「-創」或「-KY創」輔助判斷，
-// 因部分創新板個股的產業別欄位仍為原產業分類、未標示為「創新板股票」，故需以名稱後綴補強排除；一般股票名稱極少以「-創」或「-KY創」結尾，誤判風險低。
-function shouldInclude(r: BHRow | StockChange): boolean {
-  const code = r.stock_code || ''; const name = r.stock_name || ''
-  const industry = (r as BHRow).industry || (r as StockChange).industry || ''
-  if (!(industry && industry.trim())) return false
-  if (industry === 'ETF') return false
-  if (industry === '存託憑證' || industry === '存托憑證') return false
-  if (industry === '創新板股票' || industry === '創新版') return false
-  if (industry === '已下市' || industry === '特別股') return false; if (name.endsWith('-創') || name.endsWith('-KY創')) return false
-  if (/^\d{4}[A-Z]/.test(code)) return false
-    if ((r as BHRow).capital_reduction_suspected || (r as StockChange).capital_reduction_suspected) return false
-  return true
-}
-
 // ─── 評分邏輯說明 Panel ───────────────────────────────────────────────────────
 function ScoringExplanation({ useResonance, kThreshold, volumeMultiplier }: { useResonance: boolean; kThreshold: number; volumeMultiplier: number }) {
   return (
@@ -301,11 +286,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
   const weekDates = data?.meta?.week_dates || (rows[0]?.week_dates || [])
 
   // 篩選池：先套用產業別 + 大股東持有% 範圍篩選，作為統計列與評分的共同基礎
-  const filteredPool: BHRow[] = rows.filter(r =>
-    shouldInclude(r) &&
-    (industryFilter === '' || r.industry === industryFilter) &&
-    r.latest_ratio !== null && r.latest_ratio >= minRatio && r.latest_ratio <= maxRatio
-  )
+  const filteredPool: BHRow[] = filterPool(rows, { industry: industryFilter, minRatio, maxRatio })
 
   const recentWeeks = weekDates.slice(-3)
   const streakUpCount = filteredPool.filter(r => recentWeeks.length > 0 && recentWeeks.every(d => (r.week_changes[d] ?? 0) > 0)).length
@@ -317,10 +298,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
     if (p && !isStale(p, listDate)) { if (p.change_pct > 0) todayUpCount++; else if (p.change_pct < 0) todayDownCount++ }
   }
 
-  const baseScored: ScoredRow[] = filteredPool
-    .filter(r => isCandidate(r, weekDates))
-    .map(r => ({ ...r, score: scoreStock(r, weekDates), recent_change: recentTotal(r, weekDates) }))
-    .sort((a, b) => b.score - a.score || b.recent_change - a.recent_change)
+  const baseScored: ScoredRow[] = scorePool(filteredPool, weekDates)
 
   const CANDIDATE_POOL_SIZE = 60
   const candidatePool = baseScored.slice(0, CANDIDATE_POOL_SIZE)
@@ -350,16 +328,12 @@ function ScreenerWithSave({ market }: { market: Market }) {
     return () => { cancelled = true }
   }, [useResonance, candidateCodes])
 
-  const finalRows: FinalRow[] = (useResonance ? candidatePool : baseScored)
-    .map(r => {
-      const tech = techMap[r.stock_code]
-      const { bonus, signals } = useResonance
-        ? calcTechnicalBonus(tech?.series, { kThreshold, volumeMultiplier })
-        : { bonus: 0, signals: [] as string[] }
-      return { ...r, score: Math.round((r.score + bonus) * 10) / 10, techBonus: bonus, techSignals: signals }
-    })
-    .sort((a, b) => b.score - a.score || b.recent_change - a.recent_change)
-    .slice(0, 20)
+  const finalRows: FinalRow[] = topRows(useResonance ? candidatePool : baseScored, r => {
+    const { bonus, signals } = useResonance
+      ? calcTechnicalBonus(techMap[r.stock_code]?.series, { kThreshold, volumeMultiplier })
+      : { bonus: 0, signals: [] as string[] }
+    return { bonus, extra: { techBonus: bonus, techSignals: signals } }
+  })
 
   const scored: FinalRow[] = finalRows
 
@@ -382,16 +356,7 @@ function ScreenerWithSave({ market }: { market: Market }) {
     setSaveStatus('saving')
     try {
       const latestDate = weekDates[weekDates.length - 1] || new Date().toISOString().slice(0,10).replace(/-/g,'')
-      const payload = {
-        snapshot_date: latestDate,
-        market: market,
-        score_version: SCORE_VERSION,
-        stocks: scored.map(r => ({
-          stock_code: r.stock_code, stock_name: r.stock_name, industry: r.industry,
-          score: r.score, total_change: r.recent_change, latest_ratio: r.latest_ratio,
-          latest_change: r.latest_change, close_price: (priceMap[r.stock_code] || r.price)?.close, change_pct: (priceMap[r.stock_code] || r.price)?.change_pct
-        }))
-      }
+      const payload = buildSnapshot(scored, latestDate, market, priceMap)
       const res = await adminPost(`${API_BASE}/api/screener-snapshot`, {
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
       })
@@ -847,7 +812,7 @@ function HistoryPanel() {
     <div className="space-y-4">
       <div>
         <h3 className="text-sm font-semibold text-slate-700 mb-1 flex items-center gap-1.5"><History className="w-4 h-4" />起漲潛力歷史快照</h3>
-        <p className="text-xs text-slate-400 mb-2">每週儲存的起漲潛力選股，可用於回測績效追蹤</p>
+        <p className="text-xs text-slate-400 mb-2">每週六資料更新後自動儲存上市、上櫃各前 20 檔（預設篩選），可用於回測績效追蹤</p>
         <p className="text-xs text-slate-600 mb-3 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200">計分版本 v1 與 v2 的大股東定義和計分方式不同，<b>分數、持有% 與累計增幅都不可跨版本比較</b>，請只在同一版本內比較。</p>
         {dates.length === 0 && <div className="text-sm text-slate-400 py-4 text-center">尚無歷史快照。請先在「起漲潛力」面板點擊「儲存本週選股」</div>}
         {dates.length > 0 && (
