@@ -850,7 +850,7 @@ async function getKline(env: Env, code: string): Promise<Kline> {
 /** GET /api/kline-pending?limit=300&before=YYYYMMDD：供匯入程式查詢還缺哪些股票。 */
 async function handleKlinePending(request: Request, env: Env): Promise<Response> {
   const q = new URL(request.url).searchParams;
-  const limit = Math.min(Math.max(parseInt(q.get("limit") || "300", 10) || 0, 0), 1000);
+  const limit = Math.min(Math.max(parseInt(q.get("limit") || "300", 10) || 0, 0), 5000);
   const before = /^\d{8}$/.test(q.get("before") || "") ? q.get("before")! : "";
   const now = Date.now();
   await env.DB.prepare(CREATE_HISTORY_SQL).run();
@@ -864,19 +864,20 @@ async function handleKlinePending(request: Request, env: Env): Promise<Response>
   });
 }
 
-/** POST /api/kline-history {stocks:{代號: rows JSON 字串}}，需附 X-Relay-Key。 */
+/** POST /api/kline-history {stocks:{代號: rows JSON 字串}}，需附 X-Relay-Key。格式不符的只略過該檔，列在 rejected。 */
 async function handleKlineHistory(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") return errorResponse("Method Not Allowed", 405);
   const key = request.headers.get("X-Relay-Key") || "";
   if (!env.FINMIND_TOKEN || key !== await relayKey(env.FINMIND_TOKEN)) return errorResponse("Invalid relay key", 401);
   const { stocks } = await request.json() as { stocks?: Record<string, unknown> };
-  const entries = Object.entries(stocks || {});
-  const bad = entries.filter(([code, rows]) => !/^[0-9A-Z]{4,8}$/.test(code) || !isHistoryJson(rows)).map(([code]) => code);
-  if (!entries.length || entries.length > 20 || bad.length) return errorResponse(`Invalid stocks: ${bad.join(",") || entries.length}`);
+  const all = Object.entries(stocks || {});
+  if (!all.length || all.length > 20) return errorResponse(`Invalid stocks: ${all.length}`);
+  const entries = all.filter(([code, rows]) => /^[0-9A-Z]{4,8}$/.test(code) && isHistoryJson(rows));
+  const rejected = all.filter(e => !entries.includes(e)).map(([code]) => code);
   const date = taipeiDate(Date.now());
   const stmt = env.DB.prepare(SAVE_HISTORY_SQL);
-  await env.DB.batch(entries.map(([code, rows]) => stmt.bind(code, rows as string, date)));
-  return jsonResponse({ saved: entries.length });
+  if (entries.length) await env.DB.batch(entries.map(([code, rows]) => stmt.bind(code, rows as string, date)));
+  return jsonResponse({ saved: entries.length, rejected });
 }
 
 /** 將當日官方行情寫入 official_kline；失敗不影響收盤價更新，原因會列在回應中。 */
