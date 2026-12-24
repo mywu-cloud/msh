@@ -7,7 +7,7 @@
 import { bigHolderRatio, megaHolderRatio, ratioChange, round2, summarizeWeek, TOTAL_BRACKET } from "./holder-groups";
 import type { BigHolderSqlRow, BracketLike } from "./holder-groups";
 import {
-  DELETE_UNQUOTED_SQL, fetchBody, LATEST_PRICES_SQL, loadMarketPrices, loadRelayedTpex, MIN_ROWS, relayKey, retentionCutoff,
+  DELETE_UNQUOTED_SQL, fetchBody, LATEST_PRICES_SQL, loadMarketPrices, loadRelayedTpex, MIN_ROWS, retentionCutoff,
   TPEX_SOURCES, TWSE_SOURCES, UPSERT_PRICES_SQL,
 } from "./prices";
 import type { MarketResult, PriceInfo } from "./prices";
@@ -17,12 +17,17 @@ import {
   CREATE_HISTORY_SQL, isHistoryJson, parseHistory, PENDING_SQL, SAVE_HISTORY_SQL, SELECT_HISTORY_SQL, sortPending,
 } from "./kline-history";
 import { CREATE_SQL, fromRows, parseOfficial, SELECT_SQL, toPayload, TWSE_OPENAPI, UPSERT_SQL } from "./official-kline";
+import { checkWriteAccess } from "./auth";
+import { BRACKET_LEVEL_MAP, parseTdccCsv, saveWeek } from "./tdcc-upload";
+import type { HolderRow } from "./tdcc-upload";
 import { markWeeksDirty, recentWeeks, reconcileWeeks, summaryColumns, weeklySource } from "./weekly-summary";
 
 export interface Env {
   DB: D1Database;
   CACHE?: KVNamespace;
   FINMIND_TOKEN?: string;
+  /** 網頁上人工寫入（儲存選股、上傳 CSV）用的管理金鑰，見 auth.ts */
+  ADMIN_KEY?: string;
   /** "none" = 個股 K 線只用官方開放資料，不使用 FinMind 匯入的歷史 */
   KLINE_HISTORY?: string;
 }
@@ -30,7 +35,7 @@ export interface Env {
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Headers": "Content-Type, X-Admin-Key",
   "Access-Control-Expose-Headers": "X-Cache",
   "Content-Type": "application/json; charset=utf-8",
 };
@@ -442,11 +447,11 @@ async function handleAdminConceptsUpsert(request: Request, env: Env): Promise<Re
     const code = body.stock_code.trim().toUpperCase();
     if (!/^[0-9A-Z]{3,8}$/.test(code)) return errorResponse("Invalid stock code");
     const concepts = body.concepts.map(c => String(c).trim()).filter(Boolean).slice(0, 20);
-    await env.DB.prepare("DELETE FROM stock_concepts WHERE stock_code = ?").bind(code).run();
-    if (concepts.length) {
-      const stmts = concepts.map(c => env.DB.prepare("INSERT OR REPLACE INTO stock_concepts (stock_code, concept) VALUES (?,?)").bind(code, c));
-      await env.DB.batch(stmts);
-    }
+    // 同一個交易，寫入失敗時保留原有標籤
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM stock_concepts WHERE stock_code = ?").bind(code),
+      ...concepts.map(c => env.DB.prepare("INSERT OR REPLACE INTO stock_concepts (stock_code, concept) VALUES (?,?)").bind(code, c)),
+    ]);
     if (env.CACHE) {
       const keys = await env.CACHE.list({ prefix: "concepts:v1:" });
       for (const k of keys.keys) await env.CACHE.delete(k.name);
@@ -586,6 +591,8 @@ async function handleScreenerSnapshot(request: Request, env: Env): Promise<Respo
       }>;
     };
     if (!body.snapshot_date || !body.stocks?.length) return errorResponse("snapshot_date and stocks required");
+    if (!/^\d{8}$/.test(body.snapshot_date) || !["twse", "tpex", "etf", "all"].includes(body.market)) return errorResponse("snapshot_date 或 market 不正確");
+    if (body.stocks.length > 5000 || body.stocks.some(s => !/^[0-9A-Za-z]{3,8}$/.test(s.stock_code || "") || ![s.score, s.total_change, s.latest_ratio].every(Number.isFinite))) return errorResponse("stocks 內容不正確");
 
     // 舊分頁算出的是舊制分數，不可混入新版本
     if (body.score_version !== SCORE_VERSION) return errorResponse("頁面版本過舊，請重新整理後再儲存", 409);
@@ -598,7 +605,7 @@ async function handleScreenerSnapshot(request: Request, env: Env): Promise<Respo
     for (const s of body.stocks) {
       stmts.push(env.DB.prepare(
         "INSERT INTO screener_snapshots (snapshot_date, market, stock_code, stock_name, industry, score, total_change, latest_ratio, latest_change, close_price, change_pct, score_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
-      ).bind(body.snapshot_date, body.market, s.stock_code, s.stock_name || "", s.industry || "", s.score, s.total_change, s.latest_ratio, s.latest_change, s.close_price ?? null, s.change_pct ?? null, SCORE_VERSION));
+      ).bind(body.snapshot_date, body.market, s.stock_code, s.stock_name || "", s.industry || "", s.score, s.total_change, s.latest_ratio, s.latest_change ?? null, s.close_price ?? null, s.change_pct ?? null, SCORE_VERSION));
     }
     const results = await env.DB.batch(stmts);
     const inserted = results.slice(1).filter(r => r.success).length;
@@ -651,7 +658,7 @@ async function handleUploadCsv(request: Request, env: Env): Promise<Response> {
   if (!contentType.includes("multipart/form-data") && !contentType.includes("text/csv") && !contentType.includes("application/octet-stream")) {
     return jsonResponse({ error: "請以 multipart/form-data 上傳 CSV" }, 400);
   }
-  let csvText = "", dateParam = "", chunkIndexRaw = "";
+  let csvText = "", dateParam = "", chunkIndexRaw = "", totalRowsRaw = "";
   if (contentType.includes("multipart/form-data")) {
     const formData = await request.formData();
     const file = formData.get("file");
@@ -659,80 +666,33 @@ async function handleUploadCsv(request: Request, env: Env): Promise<Response> {
     csvText = await (file as File).text();
     dateParam = (formData.get("date") as string) || "";
     chunkIndexRaw = (formData.get("chunk_index") as string) || "";
+    totalRowsRaw = (formData.get("total_rows") as string) || "";
   } else {
     csvText = await request.text();
     const url = new URL(request.url);
     dateParam = url.searchParams.get("date") || "";
     chunkIndexRaw = url.searchParams.get("chunk_index") || "";
+    totalRowsRaw = url.searchParams.get("total_rows") || "";
   }
   if (!csvText.trim()) return jsonResponse({ error: "CSV 內容為空" }, 400);
-  const lines = csvText.trim().split(/\r?\n/).filter(l => l.trim());
-  const firstCells = lines[0].split(",").map(c => c.trim().replace(/^"|"$/g, ""));
-  return handleTdccCsv(lines, firstCells, dateParam, env, chunkIndexRaw);
-}
+  let week: ReturnType<typeof parseTdccCsv>;
+  try { week = parseTdccCsv(csvText, dateParam); } catch (e) { return jsonResponse({ success: false, error: (e as Error).message }, 400); }
 
-const BRACKET_LEVEL_MAP: Record<string, string> = { "1-999": "1", "1,000-5,000": "2", "5,001-10,000": "3", "10,001-15,000": "4", "15,001-20,000": "5", "20,001-30,000": "6", "30,001-40,000": "7", "40,001-50,000": "8", "50,001-100,000": "9", "100,001-200,000": "10", "200,001-400,000": "11", "400,001-600,000": "12", "600,001-800,000": "13", "800,001-1,000,000": "14", "more than 1,000,001": "15", "差異數調整（說明4）": "16", "total": "17" };
-async function handleTdccCsv(lines: string[], firstCells: string[], dateParam: string, env: Env, chunkIndexRaw: string = ""): Promise<Response> {
-  const rows = lines.map(l => l.split(",").map(c => c.trim().replace(/^"|"$/g, "")));
-  const firstCell = (firstCells[0] || "").trim();
-  const isHeader = !/^[0-9A-Za-z]{3,8}$/.test(firstCell);
-  const dataRows = isHeader ? rows.slice(1) : rows;
-  const header = isHeader ? rows[0].map(h => h.toLowerCase()) : [];
-  let dateCol = -1, stockCol = 0, bracketCol = 1, holdersCol = 2, sharesCol = 3, ratioCol = 4;
-  if (isHeader) {
-    const findCol = (names: string[]) => names.reduce<number>((f, n) => f >= 0 ? f : header.findIndex(h => h.includes(n)), -1);
-    const d = findCol(["date", "日期", "scadate"]); const s = findCol(["stock_code", "證券代號", "code", "股票"]);
-    const b = findCol(["bracket", "持股", "分級"]); const h = findCol(["holders", "人數"]);
-    const sh = findCol(["shares", "股數", "單位數"]); const r = findCol(["ratio", "比例", "佔", "%"]);
-    if (d >= 0) dateCol = d; if (s >= 0) stockCol = s; if (b >= 0) bracketCol = b;
-    if (h >= 0) holdersCol = h; if (sh >= 0) sharesCol = sh; if (r >= 0) ratioCol = r;
-  } else if (/^\d{8}$/.test(firstCell)) { dateCol = 0; stockCol = 1; bracketCol = 2; holdersCol = 3; sharesCol = 4; ratioCol = 5; }
-  const expectedCols = isHeader ? header.length : 0;
-  const normalizedDataRows = expectedCols > 0 ? dataRows.map(row => { if (row.length <= expectedCols) return row; const overflow = row.length - expectedCols; const merged = row.slice(bracketCol, bracketCol + overflow + 1).join(","); return [...row.slice(0, bracketCol), merged, ...row.slice(bracketCol + overflow + 1)]; }) : dataRows;
-  let isoDate = (dateParam || "").replace(/-/g, "");
-  if (!isoDate && normalizedDataRows.length > 0 && dateCol >= 0) {
-    const v = (normalizedDataRows[0][dateCol] || "").trim();
-    if (/^\d{8}$/.test(v)) isoDate = v;
-    else if (/^\d{4}-\d{2}-\d{2}$/.test(v)) isoDate = v.replace(/-/g, "");
+  // 未分批，或分批的第一批：取代整週
+  const replace = !chunkIndexRaw || chunkIndexRaw === "0";
+  let inserted: number;
+  try {
+    inserted = await saveWeek(env.DB, week.date, week.rows, { replace, expectedRows: parseInt(totalRowsRaw, 10) || week.rows.length });
+  } catch (e) {
+    console.error("upload-csv error:", e);
+    return jsonResponse({ success: false, error: `${week.date} 寫入失敗，原資料未變動：${(e as Error).message}` }, 409);
   }
-  if (!isoDate) isoDate = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  let inserted = 0, skipped = 0, errors = 0;
-  const isFirstChunk = !chunkIndexRaw || chunkIndexRaw === "0";
-  // 開始前先標記一次：萬一中途中斷，下次讀取仍會重算，不會停在舊的彙總
-  if (isFirstChunk) await markWeeksDirty(env.DB, [isoDate]);
-  if (isFirstChunk) { try { await env.DB.prepare("DELETE FROM distributions WHERE date = ?").bind(isoDate).run(); } catch(e) { console.error("DELETE error:", e); } }
-  let firstError = "";
-  const touchedDates = new Set([isoDate]);
-  const BATCH = 100;
-  for (let i = 0; i < normalizedDataRows.length; i += BATCH) {
-    const batch = normalizedDataRows.slice(i, i + BATCH);
-    if (!batch.length) continue;
-    const stmts: D1PreparedStatement[] = [];
-    let batchSkipped = 0;
-    for (const row of batch) {
-      const minCols = Math.max(stockCol, bracketCol, holdersCol, sharesCol, ratioCol) + 1;
-      if (row.length < minCols) { skipped++; batchSkipped++; continue; }
-      const code = (row[stockCol] || "").replace(/\s/g, "").substring(0, 10);
-      if (!code || !/^[0-9A-Za-z]{3,8}$/.test(code)) { skipped++; batchSkipped++; continue; }
-      let rowDate = isoDate;
-      if (dateCol >= 0 && row[dateCol]) { const raw = row[dateCol].trim(); if (/^\d{8}$/.test(raw)) rowDate = raw; else if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) rowDate = raw.replace(/-/g, ""); }
-      touchedDates.add(rowDate);
-      const rawBracket = (row[bracketCol] || "").trim(); const bracket = (BRACKET_LEVEL_MAP[rawBracket.toLowerCase()] || rawBracket).substring(0, 50);
-      const holders = parseInt((row[holdersCol] || "0").replace(/,/g, "")) || 0;
-      const shares = parseInt((row[sharesCol] || "0").replace(/,/g, "")) || 0;
-      const ratio = parseFloat((row[ratioCol] || "0").replace(/,/g, "")) || 0;
-      stmts.push(env.DB.prepare("INSERT INTO distributions (stock_code, date, bracket, holders, shares, ratio) VALUES (?,?,?,?,?,?)").bind(code, rowDate, bracket, holders, shares, ratio));
-    }
-    if (!stmts.length) continue;
-    try {
-      const results = await env.DB.batch(stmts);
-      const ok = results.filter(r => r.success).length;
-      inserted += ok; errors += stmts.length - ok;
-    } catch(e) { if (!firstError) firstError = e instanceof Error ? e.message : String(e); errors += stmts.length; }
-  }
-  await markWeeksDirty(env.DB, touchedDates);
+  await markWeeksDirty(env.DB, [week.date]);
   try { await invalidateHolderCaches(env); } catch (e) { console.error("cache clear error:", e); }
-  return jsonResponse({ success: inserted > 0, source: "tdcc", message: `TDCC：匯入 ${inserted} 筆，略過 ${skipped} 筆，失敗 ${errors} 筆`, date: isoDate, total_rows: dataRows.length, inserted, skipped, errors, ...(firstError ? { first_error: firstError } : {}) });
+  return jsonResponse({
+    success: true, source: "tdcc", message: `TDCC：匯入 ${inserted} 筆，略過 ${week.skipped} 筆，失敗 0 筆`,
+    date: week.date, total_rows: week.total, inserted, skipped: week.skipped, errors: 0,
+  });
 }
 
 // ─── handleStockDetail ──────────────────────────────────────────────────────
@@ -864,11 +824,9 @@ async function handleKlinePending(request: Request, env: Env): Promise<Response>
   });
 }
 
-/** POST /api/kline-history {stocks:{代號: rows JSON 字串}}，需附 X-Relay-Key。格式不符的只略過該檔，列在 rejected。 */
+/** POST /api/kline-history {stocks:{代號: rows JSON 字串}}。格式不符的只略過該檔，列在 rejected。 */
 async function handleKlineHistory(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") return errorResponse("Method Not Allowed", 405);
-  const key = request.headers.get("X-Relay-Key") || "";
-  if (!env.FINMIND_TOKEN || key !== await relayKey(env.FINMIND_TOKEN)) return errorResponse("Invalid relay key", 401);
   const { stocks } = await request.json() as { stocks?: Record<string, unknown> };
   const all = Object.entries(stocks || {});
   if (!all.length || all.length > 20) return errorResponse(`Invalid stocks: ${all.length}`);
@@ -1277,32 +1235,22 @@ async function handleFetchFinMindDistribution(request: Request, env: Env): Promi
     const rows = json.data || [];
     if (!rows.length) return jsonResponse({ success: false, message: "FinMind 該日期沒有資料", date: isoDate });
 
-    await markWeeksDirty(env.DB, [isoDate, dateParam]);
-    await env.DB.prepare("DELETE FROM distributions WHERE date = ? OR date = ?").bind(isoDate, dateParam).run();
-
-    let inserted = 0, skipped = 0, errors = 0, firstError = "";
-    const BATCH = 100;
-    for (let i = 0; i < rows.length; i += BATCH) {
-          const batch = rows.slice(i, i + BATCH);
-          const stmts: D1PreparedStatement[] = [];
-          for (const row of batch) {
-                  const code = (row.stock_id || "").trim();
-                  if (!code || !/^[0-9A-Za-z]{3,8}$/.test(code)) { skipped++; continue; }
-                  const rawBracket = (row.HoldingSharesLevel || "").trim();
-                  const bracket = (BRACKET_LEVEL_MAP[rawBracket.toLowerCase()] || rawBracket).substring(0, 50);
-                  const holders = row.people || 0;
-                  const shares = row.unit || 0;
-                  const ratio = row.percent || 0;
-                  stmts.push(env.DB.prepare("INSERT INTO distributions (stock_code, date, bracket, holders, shares, ratio) VALUES (?,?,?,?,?,?)").bind(code, isoDate, bracket, holders, shares, ratio));
-          }
-          if (!stmts.length) continue;
-          try {
-                  const results = await env.DB.batch(stmts);
-                  const ok = results.filter(r => r.success).length;
-                  inserted += ok; errors += stmts.length - ok;
-          } catch (e) { if (!firstError) firstError = e instanceof Error ? e.message : String(e); errors += stmts.length; }
+    let skipped = 0;
+    const week: HolderRow[] = [];
+    for (const row of rows) {
+      const code = (row.stock_id || "").trim();
+      if (!/^[0-9A-Za-z]{3,8}$/.test(code)) { skipped++; continue; }
+      const raw = (row.HoldingSharesLevel || "").trim();
+      week.push([code, (BRACKET_LEVEL_MAP[raw.toLowerCase()] || raw).slice(0, 50), row.people || 0, row.unit || 0, row.percent || 0]);
     }
-    await markWeeksDirty(env.DB, [isoDate, dateParam]);
+    let inserted: number;
+    try {
+      inserted = await saveWeek(env.DB, isoDate, week, { replace: true, expectedRows: week.length });
+    } catch (e) {
+      console.error("fetch-finmind-distribution error:", e);
+      return errorResponse(`${isoDate} 寫入失敗，原資料未變動：${(e as Error).message}`, 409);
+    }
+    await markWeeksDirty(env.DB, [isoDate]);
     if (env.CACHE) {
             try {
                       await invalidateHolderCaches(env);
@@ -1310,19 +1258,15 @@ async function handleFetchFinMindDistribution(request: Request, env: Env): Promi
                       for (const k of distList.keys) await env.CACHE.delete(k.name);
             } catch (e) { console.error("cache clear error:", e); }
     }
-    return jsonResponse({ success: inserted > 0, source: "finmind", message: `FinMind：匯入 ${inserted} 筆，略過 ${skipped} 筆，失敗 ${errors} 筆`, date: isoDate, total_rows: rows.length, inserted, skipped, errors, ...(firstError ? { first_error: firstError } : {}) });
+    return jsonResponse({ success: true, source: "finmind", message: `FinMind：匯入 ${inserted} 筆，略過 ${skipped} 筆`, date: isoDate, total_rows: rows.length, inserted, skipped, errors: 0 });
 }
 
 // ─── handleRefreshPrices (POST) ──────────────────────────────────────────────
 // Manual trigger for price refresh.
-// Body（選填）：櫃買 tpex_mainboard_quotes 的原始 JSON，需附 X-Relay-Key。
+// Body（選填）：櫃買 tpex_mainboard_quotes 的原始 JSON。
 async function handleRefreshPrices(request: Request, env: Env): Promise<Response> {
   if (request.method !== 'POST') return errorResponse('Method Not Allowed', 405);
   const relayed = await request.text();
-  if (relayed) {
-    const key = request.headers.get('X-Relay-Key') || '';
-    if (!env.FINMIND_TOKEN || key !== await relayKey(env.FINMIND_TOKEN)) return errorResponse('Invalid relay key', 401);
-  }
   const result = await handleFetchAndSavePrices(env, relayed);
   return jsonResponse(result);
 }
@@ -1364,6 +1308,11 @@ async function prewarmCaches(env: Env): Promise<{ warmed: number; failed: number
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS_HEADERS });
+    // 所有寫入都是 POST，在此統一驗證；讀取維持公開
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      const denied = await checkWriteAccess(request.headers, env);
+      if (denied) return errorResponse(denied.message, denied.status);
+    }
     const url = new URL(request.url);
     const path = url.pathname;
     if (path === "/api/big-holder-changes" || path === "/api/big-holder-changes/") return handleBigHolderChanges(request, env);

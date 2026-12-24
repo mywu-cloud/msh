@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useRef } from 'react'
+import { adminPost } from '@/lib/admin'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://msh-api.tw-mywu.workers.dev'
 const CHUNK_ROWS = 3000  // 每批上傳筆數，避免 Worker CPU 超時
@@ -47,20 +48,23 @@ async function uploadCsvInChunks(file: File): Promise<FileResult> {
     form.append('file', new Blob([chunkCsv], { type: 'text/csv' }), file.name)
     form.append('source', 'tdcc')
     form.append('chunk_index', String(i))
+    form.append('total_rows', String(dataLines.length))
 
-    const res = await fetch(`${API_BASE}/api/upload-csv`, { method: 'POST', body: form })
-    if (!res.ok) {
-      totalErrors += chunk.length
-      continue
+    // 任何一批失敗就停止，避免留下缺一段的資料；重新上傳同一檔案會整週取代
+    let json: Partial<ChunkResult>
+    try {
+      const res = await adminPost(`${API_BASE}/api/upload-csv`, { body: form })
+      json = await res.json()
+    } catch (e) {
+      json = { success: false, error: e instanceof Error ? e.message : '網路錯誤' }
     }
-    const json: ChunkResult = await res.json()
-    if (json.success) {
-      totalInserted += json.inserted || 0
-      totalErrors += json.errors || 0
-      if (json.date && !date) date = json.date
-    } else {
-      totalErrors += chunk.length
+    if (!json.success) {
+      const state = i === 0 ? '未寫入任何資料' : `已寫入前 ${i} 批，該週資料不完整，請重新上傳`
+      return { file: file.name, success: false, totalInserted, totalErrors: dataLines.length - totalInserted, date, chunks: totalChunks, detail: `第 ${i + 1}/${totalChunks} 批失敗：${json.error || '未知錯誤'}（${state}）` }
     }
+    totalInserted += json.inserted || 0
+    totalErrors += json.errors || 0
+    if (json.date && !date) date = json.date
   }
 
   return {

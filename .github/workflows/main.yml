@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       scrape_dates:
-        description: '指定日期（逗號分隔 YYYYMMDD，如 20260522,20260515），留空則抓最新週'
+        description: '核對用日期 YYYYMMDD（集保只提供最新一週，不符時不寫入）；留空則直接抓最新週'
         required: false
         default: ''
 
@@ -30,6 +30,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
           SCRAPE_DATES: ${{ github.event.inputs.scrape_dates }}
       - name: Commit and push data
         run: |
