@@ -36,10 +36,12 @@ export function sortPending(rows: Array<{ stock_code: string; month: string; row
   return [...latest].sort((a, b) => b[1].value - a[1].value || a[0].localeCompare(b[0])).map(([code]) => code);
 }
 
-/** 匯入內容的檢查：已由匯入程式轉換好，只確認格式，避免在 Worker 逐列解析。 */
+/** 匯入內容的檢查：已由匯入程式轉換好，只看頭尾格式，避免在 Worker 逐列解析。剛上市的股票只有一列。 */
+const ROW = String.raw`\["20\d{6}",[\d.]+,[\d.]+,[\d.]+,[\d.]+,\d+,(?:null|-?[\d.]+)\]`;
+const HISTORY_RE = new RegExp(`^\\[${ROW}(?:,\\[[\\s\\S]*\\])?\\]$`);
+
 export function isHistoryJson(s: unknown): s is string {
-  return typeof s === "string" && s.length < 500_000
-    && (s === "[]" || /^\[\["20\d{6}",[\d.]+,[\d.]+,[\d.]+,[\d.]+,\d+,(null|-?[\d.]+)\][\s\S]*\]\]$/.test(s));
+  return typeof s === "string" && s.length < 500_000 && (s === "[]" || HISTORY_RE.test(s));
 }
 
 export const parseHistory = (s: string) => JSON.parse(s) as PricedTuple[];

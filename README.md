@@ -48,7 +48,7 @@
 - **其他網站要在頁內開啟個股頁**：載入 `https://majorsh.pages.dev/quote-viewer.js`，並在連結加上 `data-quote="代號"`，用法見檔案開頭（`frontend/public/quote-viewer.js`，月營收、EPS 排行、ETF 持股共用，修改時會同時影響這些網站）。
 - `/api/kline/:code` 回傳近 3 年日 K，`/api/technical/:code` 用同一份資料。兩個來源都存在 D1，合併時同一天以官方為準，開網頁時不需查詢外部來源：
   - **官方開放資料** `official_kline`（`backend/src/official-kline.ts`）：每日更新收盤價時，由證交所、櫃買中心 OpenAPI 取得。上櫃為當日 19:30，上市 OpenAPI 隔日清晨才更新，所以隔日 06:30 才有前一日的 K 棒。OpenAPI 只有最新一天，漏掉的日子無法補抓，需重新匯入歷史。
-  - **歷史** `kline_history`（`backend/src/kline-history.ts`）：官方累積之前的日子，由「Import Price History」工作從 FinMind 分批匯入，每檔只需一次。尚未匯入的股票第一次被查看時會當場抓取並存檔；抓不到時 API 回傳 `pending: true`，頁面顯示「建檔中」而不畫圖。
+  - **歷史** `kline_history`（`backend/src/kline-history.ts`）：官方累積之前的日子，由「Import Price History」工作從 FinMind 勻速匯入，每檔只需一次。尚未匯入的股票第一次被查看時會當場抓取並存檔；抓不到時 API 回傳 `pending: true`，頁面顯示「建檔中」而不畫圖。
   - 官方資料有缺漏時，手動執行該工作並填 `before`（YYYYMMDD），會重新匯入該日之前匯入的股票。
   - FinMind 的授權聲明不含對外再散布；將 `wrangler.toml` 的 `KLINE_HISTORY` 改為 `none` 即不使用這份歷史。
 - **不要改抓證交所網站的歷史查詢**：網站使用條款禁止以程式擷取與未經同意的散布，只有政府資料開放平臺授權的資料例外。

@@ -34,5 +34,7 @@ test("待匯入：排除已匯入，依最近一日成交金額排序", () => {
 test("匯入格式檢查", () => {
   assert.equal(isHistoryJson(ROWS), true);
   assert.equal(isHistoryJson("[]"), true);
+  assert.equal(isHistoryJson('[["20261223",10,11,9,10,1000,10]]'), true, "剛上市只有一天");
+  assert.equal(isHistoryJson('[["20261223",10,11,9,10,1000,10],]'), false);
   for (const bad of [null, "", "{}", "[[1,2]]", '[["20261222",1,2,3,4,5]]', ROWS.slice(0, -2)]) assert.equal(isHistoryJson(bad), false, String(bad));
 });
