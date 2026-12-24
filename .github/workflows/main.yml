@@ -16,6 +16,8 @@ permissions:
 jobs:
   scrape:
     runs-on: ubuntu-latest
+    outputs:
+      date: ${{ steps.scraper.outputs.date }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,6 +28,7 @@ jobs:
           python-version: '3.11'
       - run: pip install -r scraper/requirements.txt
       - run: python scraper/main.py
+        id: scraper
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -42,3 +45,23 @@ jobs:
           git push
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # 以網頁的預設篩選儲存上市、上櫃「起漲潛力」前 20 檔；已手動儲存的不覆蓋
+  snapshot:
+    needs: scrape
+    if: ${{ !cancelled() && needs.scrape.outputs.date != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Save screener snapshots
+        working-directory: frontend
+        run: npx --yes tsx@4 scripts/save-screener.ts "$DATA_DATE"
+        env:
+          DATA_DATE: ${{ needs.scrape.outputs.date }}
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}

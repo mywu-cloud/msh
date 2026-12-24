@@ -266,6 +266,10 @@ def main():
     log.info("\n" + "=" * 60)
     log.info("MSH 爬蟲執行完成")
     log.info("=" * 60)
+    # 交給下一個工作儲存選股快照
+    if success_dates and os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"date={max(success_dates)}\n")
     # 有任何一週沒寫入就讓工作顯示失敗，才會收到通知
     return 0 if len(success_dates) == len(target_dates) else 1
 
