@@ -20,6 +20,8 @@ import requests
 from bs4 import BeautifulSoup
 import pytz
 
+from stock_info import SOURCES, build_stocks, upsert_stocks
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -30,8 +32,6 @@ log = logging.getLogger(__name__)
 TW_TZ = pytz.timezone("Asia/Taipei")
 TDCC_BASE = "https://www.tdcc.com.tw"
 TDCC_QUERY_URL = "https://www.tdcc.com.tw/portal/zh/smWeb/qryStock"
-TWSE_API_BASE = "https://openapi.twse.com.tw/v1"
-TPEX_API_BASE = "https://www.tpex.org.tw/openapi/v1"
 WORKER_UPLOAD_URL = "https://msh-api.tw-mywu.workers.dev/api/upload-csv"
 
 # 寫入金鑰由共用密鑰衍生，不傳送密鑰本身（backend/src/auth.ts）
@@ -140,31 +140,6 @@ class WorkerUploader:
             return False
 
 
-class CloudflareD1Writer:
-    def __init__(self):
-        self.base = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/d1/database/{CF_D1_DB_ID}"
-        self.headers = {"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"}
-
-    def upsert_stocks(self, stocks):
-        if not stocks:
-            return
-        total = 0
-        for i in range(0, len(stocks), 100):
-            batch = stocks[i:i+100]
-            stmts = [{
-                "sql": ("INSERT INTO stock_info (stock_code,stock_name,market,updated_at) VALUES (?,?,?,?) "
-                        "ON CONFLICT(stock_code) DO UPDATE SET "
-                        "stock_name=CASE WHEN excluded.stock_name!='' THEN excluded.stock_name ELSE stock_name END,"
-                        "market=CASE WHEN excluded.market!='' THEN excluded.market ELSE market END,"
-                        "updated_at=excluded.updated_at"),
-                "params": [str(s.get("stock_code","")), str(s.get("stock_name","")), str(s.get("market","")), tw_now().strftime("%Y-%m-%d")]
-            } for s in batch]
-            r = requests.post(f"{self.base}/batch", headers=self.headers, json={"statements": stmts}, timeout=120)
-            if r.json().get("success"):
-                total += len(batch)
-        log.info(f"upsert_stocks: {total} 筆")
-
-
 class StockInfoFetcher:
     def __init__(self):
         self.session = get_session()
@@ -182,14 +157,13 @@ class StockInfoFetcher:
             log.error(f"fetch error {url}: {e}")
             return []
 
-    def fetch_twse_stocks(self):
-        data = self._fetch_json(f"{TWSE_API_BASE}/exchangeReport/STOCK_DAY_ALL")
-        log.info(f"TWSE: {len(data)} 筆")
-        return data
-
-    def fetch_tpex_stocks(self):
-        data = self._fetch_json(f"{TPEX_API_BASE}/exchangeReport/DAILY_CLOSE_QUOTES")
-        log.info(f"TPEX: {len(data)} 筆")
+    def fetch_all(self):
+        data = {}
+        for name, url in SOURCES.items():
+            data[name] = self._fetch_json(url)
+            log.info(f"{name}: {len(data[name])} 筆")
+            if not data[name]:
+                print(f"::warning::股票名單來源 {name} 沒有資料")
         return data
 
 
@@ -211,7 +185,6 @@ def main():
     info_fetcher = StockInfoFetcher()
 
     d1_available = CF_ACCOUNT_ID and CF_API_TOKEN and CF_D1_DB_ID
-    d1 = CloudflareD1Writer() if d1_available else None
 
     dates = tdcc.fetch_available_dates()
     if not dates:
@@ -246,22 +219,16 @@ def main():
 
     log.info(f"\n完成: {len(success_dates)}/{len(target_dates)} 成功")
 
-    if d1:
-        twse = info_fetcher.fetch_twse_stocks()
-        tpex = info_fetcher.fetch_tpex_stocks()
-        stocks = []
-        for r in twse:
-            c = str(r.get("Code","")).strip()
-            n = str(r.get("Name","")).strip()
-            if c and len(c) >= 4:
-                stocks.append({"stock_code": c, "stock_name": n, "market": "twse"})
-        for r in tpex:
-            c = str(r.get("SecuritiesCompanyCode", r.get("Code",""))).strip()
-            n = str(r.get("CompanyName", r.get("Name",""))).strip()
-            if c and len(c) >= 4:
-                stocks.append({"stock_code": c, "stock_name": n, "market": "tpex"})
-        if stocks:
-            d1.upsert_stocks(stocks)
+    # 股票名稱、市場、產業。失敗不影響股權資料，只發出警告
+    if d1_available:
+        try:
+            stocks = build_stocks(**info_fetcher.fetch_all())
+            url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/d1/database/{CF_D1_DB_ID}/query"
+            headers = {"Authorization": f"Bearer {CF_API_TOKEN}"}
+            changed = upsert_stocks(requests.post, url, headers, stocks, tw_now().strftime("%Y-%m-%d"))
+            log.info(f"股票名單: {len(stocks)} 檔，異動 {changed} 筆")
+        except Exception as e:
+            print(f"::warning::股票名單更新失敗：{e}")
 
     log.info("\n" + "=" * 60)
     log.info("MSH 爬蟲執行完成")
