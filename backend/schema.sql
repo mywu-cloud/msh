@@ -3,17 +3,17 @@
 -- Run: wrangler d1 execute msh-stock-db --file=schema.sql
 
 -- ─── Stock Info ─────────────────────────────────────────────────────────────
-CREATE TABLE IF NOT EXISTS stock_info (
-      stock_code    TEXT PRIMARY KEY,
-      stock_name    TEXT NOT NULL DEFAULT '',
-      market        TEXT NOT NULL DEFAULT '',  -- 'twse' | 'tpex'
-    industry      TEXT DEFAULT '',
-      pe_ratio      REAL DEFAULT NULL,
-      updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
-  );
+-- 寫入用 stocks；stock_info 是唯讀檢視表，查詢用。與正式站結構一致（2026-12-27 核對）
+CREATE TABLE IF NOT EXISTS stocks (
+  stock_code TEXT PRIMARY KEY,
+  stock_name TEXT,
+  market     TEXT,  -- 'twse' | 'tpex'
+  industry   TEXT,
+  updated_at TEXT
+);
 
-CREATE INDEX IF NOT EXISTS idx_stock_info_market ON stock_info(market);
-CREATE INDEX IF NOT EXISTS idx_stock_info_name ON stock_info(stock_name);
+CREATE VIEW IF NOT EXISTS stock_info AS
+SELECT stock_code, stock_name, market, industry, NULL as pe_ratio, updated_at FROM stocks;
 
 -- ─── Holder Distribution ─────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS holder_distribution (

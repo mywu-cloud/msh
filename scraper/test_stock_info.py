@@ -7,7 +7,7 @@ from pathlib import Path
 from stock_info import build_stocks, upsert_stocks
 
 SCHEMA = (Path(__file__).parent.parent / "backend/schema.sql").read_text(encoding="utf-8")
-CREATE = re.search(r"CREATE TABLE IF NOT EXISTS stock_info \(.*?\);", SCHEMA, re.S).group(0)
+CREATE = "".join(re.findall(r"CREATE (?:TABLE IF NOT EXISTS stocks|VIEW IF NOT EXISTS stock_info)\b.*?;", SCHEMA, re.S))
 
 
 class Response:
@@ -23,9 +23,10 @@ class Response:
 class StockInfoTest(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(":memory:")
-        self.db.execute(CREATE)
-        self.db.executemany("INSERT INTO stock_info (stock_code, stock_name, market, industry) VALUES (?,?,?,?)", [
+        self.db.executescript(CREATE)
+        self.db.executemany("INSERT INTO stocks (stock_code, stock_name, market, industry) VALUES (?,?,?,?)", [
             ("1721", "三晃", "twse", "化學生技醫療"), ("2330", "台積電", "twse", "半導體業"), ("9999", "已下市股", "twse", "已下市"),
+            ("3718", None, None, None),
         ])
         self.urls = []
 

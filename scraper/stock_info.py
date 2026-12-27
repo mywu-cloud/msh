@@ -1,4 +1,7 @@
-"""股票名稱、市場與產業（stock_info）的整理與寫入。"""
+"""股票名稱、市場與產業的整理與寫入。
+
+寫入的是 stocks 資料表；stock_info 是它的唯讀檢視表，供查詢使用，不能直接寫。
+"""
 import json
 
 TWSE_API_BASE = "https://openapi.twse.com.tw/v1"
@@ -29,17 +32,17 @@ INDUSTRY = {
 # 名稱與市場以最新資料為準（公司改名、上櫃轉上市）；產業只補空白，不覆蓋既有分類。
 # 內容沒變的列不寫入，changes 即實際異動數。
 UPSERT_SQL = """
-INSERT INTO stock_info (stock_code, stock_name, market, industry, updated_at)
+INSERT INTO stocks (stock_code, stock_name, market, industry, updated_at)
 SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]'), json_extract(value, '$[3]'), ?2
 FROM json_each(?1) WHERE true
 ON CONFLICT(stock_code) DO UPDATE SET
   stock_name = excluded.stock_name,
   market = excluded.market,
-  industry = CASE WHEN COALESCE(stock_info.industry, '') = '' THEN excluded.industry ELSE stock_info.industry END,
+  industry = CASE WHEN COALESCE(stocks.industry, '') = '' THEN excluded.industry ELSE stocks.industry END,
   updated_at = excluded.updated_at
-WHERE stock_info.stock_name IS NOT excluded.stock_name
-   OR stock_info.market IS NOT excluded.market
-   OR (COALESCE(stock_info.industry, '') = '' AND excluded.industry != '')
+WHERE stocks.stock_name IS NOT excluded.stock_name
+   OR stocks.market IS NOT excluded.market
+   OR (COALESCE(stocks.industry, '') = '' AND excluded.industry != '')
 """
 
 
